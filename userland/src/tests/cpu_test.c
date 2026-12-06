@@ -7,12 +7,15 @@
  *
  * usage: cpu_test [SECONDS]    without an argument only the numbers; with one, wait that long
  *                             (for a moment when the system is quiet) and then do the work
+ *        cpu_test --clock      time dependent adds on the current logical CPU
  */
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <time.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -67,9 +70,34 @@ work(void *arg)
 	return NULL;
 }
 
+static int
+clock_sample(void)
+{
+#if defined(__aarch64__)
+	size_t first_cpu, last_cpu;
+	uint64_t value = 0;
+	const unsigned groups = 512, adds_per_group = 1024;
+	if (pthread_cpu_number_np(&first_cpu) != 0) return 1;
+	uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	for (unsigned i = 0; i < groups; i++) {
+		__asm__ volatile (".rept 1024\n\tadd %0, %0, #1\n\t.endr" : "+r"(value));
+	}
+	uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	if (pthread_cpu_number_np(&last_cpu) != 0 || end <= start || value != groups * adds_per_group) return 1;
+	printf("cpu_test: chain start_us=%llu end_us=%llu cpu=%zu end_cpu=%zu adds=%llu elapsed_ns=%llu\n",
+	    (unsigned long long)(start / 1000), (unsigned long long)(end / 1000),
+	    first_cpu, last_cpu, (unsigned long long)value, (unsigned long long)(end - start));
+	return first_cpu == last_cpu ? 0 : 1;
+#else
+	fputs("cpu_test: --clock requires arm64\n", stderr);
+	return 1;
+#endif
+}
+
 int
 main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "--clock") == 0) return clock_sample();
 	int active = number("hw.activecpu"), threads = active < 2 ? 2 : active > MOST ? MOST : active;
 	int where[MOST], seen = 0;
 	pthread_t thread[MOST];

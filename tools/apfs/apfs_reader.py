@@ -198,8 +198,8 @@ class Omap:
 # ---------------------------------------------------------------- container
 
 class Container:
-    def __init__(self, path):
-        self.image = open_image(path)
+    def __init__(self, path, *, image=None):
+        self.image = open_image(path) if image is None else image
         self.path = path
         head = self.image.read(0, 4096)
         if head[32:36] != NX_MAGIC:

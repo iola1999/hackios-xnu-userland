@@ -350,8 +350,7 @@ setup_app_container_env(const char *name)
  * WebKit VP9 software decoding preference injection:
  * WebKit gates libvpx VP9 software decoding behind the internal debug feature
  * 'SWVPDecodersAlwaysEnabled'. Hook -[WKPreferences init] to enable this feature
- * on preferences instances, register libwebrtc VP9 decoder if present,
- * and configure user defaults. Pure C implementation using ObjC runtime.
+ * on preferences instances and configure user defaults.
  */
 static IMP orig_wkpref_init;
 static int app_vp9_hook_installed;
@@ -419,12 +418,6 @@ app_enable_webkit_vp9(void)
 		return;
 	}
 	vp9_defaults_scheduled = 1;
-	/* Also invoke libwebrtc registerWebKitVP9Decoder directly if loaded in this process */
-	void (*reg_vp9)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "_ZN6webrtc26registerWebKitVP9DecoderEv");
-	if (reg_vp9 != NULL) {
-		reg_vp9();
-		fprintf(stderr, "annibale-app: registered libwebrtc VP9 decoder\n");
-	}
 	dispatch_async(dispatch_get_main_queue(), ^{
 		Class defsCls = objc_getClass("NSUserDefaults");
 		if (defsCls != NULL) {

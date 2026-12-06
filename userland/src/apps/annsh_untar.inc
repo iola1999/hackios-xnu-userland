@@ -19,6 +19,9 @@
  * The last line gives the counts, the archive's size and its CRC-32 (the polynomial of zlib's
  * crc32), which the host compares with the archive it sent.
  */
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -59,6 +62,18 @@ make_dirs(const char *path)
 static uint32_t
 untar_crc(uint32_t crc, const unsigned char *data, size_t n)
 {
+#if defined(__ARM_FEATURE_CRC32) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+	crc = ~crc;
+	while (n >= sizeof(uint64_t)) {
+		uint64_t word;
+		memcpy(&word, data, sizeof(word));
+		crc = __crc32d(crc, word);
+		data += sizeof(word);
+		n -= sizeof(word);
+	}
+	while (n-- > 0)
+		crc = __crc32b(crc, *data++);
+#else
 	static uint32_t table[256];
 
 	if (table[1] == 0) {
@@ -73,6 +88,7 @@ untar_crc(uint32_t crc, const unsigned char *data, size_t n)
 	crc = ~crc;
 	while (n-- > 0)
 		crc = table[(crc ^ *data++) & 0xff] ^ (crc >> 8);
+#endif
 	return ~crc;
 }
 
