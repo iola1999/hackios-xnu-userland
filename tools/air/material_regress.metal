@@ -30,19 +30,44 @@ struct GlassOut {
     half4 color1 [[color(1)]];
 };
 
+struct GlassTrace {
+    float4 color0 [[color(0)]];
+    half4 color1 [[color(1)]];
+    float4 sampled [[color(2)]];
+    float4 coordinates [[color(3)]];
+};
+
+static inline GlassTrace shade_glass(QuadOut in, float4 dst0, half4 dst1,
+                                    texture2d<float> src, sampler samp)
+{
+    float2 refract_uv = clamp(in.uv + float2(dst1.r, dst1.g) * 0.0625f, 0.0f, 1.0f);
+    float4 sample_c = src.sample(samp, refract_uv);
+    float fresnel = clamp(0.25f + 0.5f * length(in.uv - float2(0.5f)), 0.0f, 1.0f);
+    GlassTrace out;
+    out.color0 = float4(mix(dst0.rgb, sample_c.rgb, 0.45f) + float3(fresnel * 0.15f), 0.75f);
+    out.color1 = half4(half3(dst1.rgb) * half(0.6h) + half3(sample_c.rgb) * half(0.4h), half(1.0h));
+    out.sampled = sample_c;
+    out.coordinates = float4(refract_uv, in.uv);
+    return out;
+}
+
 fragment GlassOut mr_glass_fbfetch(QuadOut in [[stage_in]],
                                    float4 dst0 [[color(0)]],
                                    half4 dst1 [[color(1)]],
                                    texture2d<float> src [[texture(0)]],
                                    sampler samp [[sampler(0)]])
 {
-    float2 refract_uv = clamp(in.uv + float2(dst1.r, dst1.g) * 0.0625f, 0.0f, 1.0f);
-    float4 sample_c = src.sample(samp, refract_uv);
-    float fresnel = clamp(0.25f + 0.5f * length(in.uv - float2(0.5f)), 0.0f, 1.0f);
-    GlassOut out;
-    out.color0 = float4(mix(dst0.rgb, sample_c.rgb, 0.45f) + float3(fresnel * 0.15f), 0.75f);
-    out.color1 = half4(half3(dst1.rgb) * half(0.6h) + half3(sample_c.rgb) * half(0.4h), half(1.0h));
-    return out;
+    GlassTrace result = shade_glass(in, dst0, dst1, src, samp);
+    return {result.color0, result.color1};
+}
+
+fragment GlassTrace mr_glass_trace(QuadOut in [[stage_in]],
+                                   float4 dst0 [[color(0)]],
+                                   half4 dst1 [[color(1)]],
+                                   texture2d<float> src [[texture(0)]],
+                                   sampler samp [[sampler(0)]])
+{
+    return shade_glass(in, dst0, dst1, src, samp);
 }
 
 /* 2. Half-precision 5-tap Gaussian blur reading RGBA16F with linear clamp sampler. */
@@ -169,4 +194,16 @@ fragment float4 mr_g3_alias_rel(QuadOut in [[stage_in]],
 {
     uint idx = (uint(in.position.x) + uint(in.position.y) * 3u) & 7u;
     return tbl.entries[idx];
+}
+
+fragment float4 mr_filter_edges(QuadOut in [[stage_in]], texture2d<float> src [[texture(0)]],
+                                sampler samp [[sampler(0)]])
+{
+    uint2 idx = uint2(in.position.xy);
+    float2 size = float2(src.get_width(), src.get_height());
+    float2 pos = float2(int2(idx) - 8) * float2(3.125f, 2.875f) +
+                 float2((idx.x * 33u + idx.y * 7u) & 255u,
+                        (idx.y * 29u + idx.x * 11u) & 255u) / 256.f;
+    float2 phase = select(float2(-0.375f), float2(0.625f), (idx & 1u) != 0u);
+    return src.sample(samp, (pos + phase / 256.f + 0.5f) / size);
 }

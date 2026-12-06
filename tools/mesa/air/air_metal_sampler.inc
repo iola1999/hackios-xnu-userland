@@ -305,6 +305,14 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
    return true;
 }
 
+static bool
+uses_linear_base_level(const struct rwa_sampler_state *state)
+{
+   return state->normalized_coordinates && state->min_filter == RWA_FILTER_LINEAR &&
+          state->mag_filter == RWA_FILTER_LINEAR && state->mip_filter == RWA_MIP_NOT_MIPMAPPED &&
+          state->max_anisotropy <= 1 && state->lod_min == 0;
+}
+
 struct rwa_sampler *
 rwa_sampler_create(struct rwa_device *device, const struct rwa_sampler_state *state,
                    char *why, size_t why_size)
@@ -325,6 +333,7 @@ rwa_sampler_create(struct rwa_device *device, const struct rwa_sampler_state *st
       return NULL;
    }
    sampler->device = device;
+   sampler->linear_level_zero = uses_linear_base_level(state);
    sampler->cubic = state->min_filter == RWA_FILTER_CUBIC ||
                     state->mag_filter == RWA_FILTER_CUBIC;
    sampler->cso = device->pipe->create_sampler_state(device->pipe, &st);

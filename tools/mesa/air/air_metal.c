@@ -175,7 +175,7 @@ struct rwa_sampler {
    struct rwa_device *device;
    void *cso;           /* no comparison: what a plain sample() wants */
    void *cso_compare;   /* the same state with the comparison switched on */
-   bool cubic;
+   bool cubic, linear_level_zero;
 };
 
 /* What a kernel does with texture slot n, from both of the frontend's answers.
@@ -814,6 +814,7 @@ rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_
 #include "air_metal_dispatch.inc"
 #include "air_metal_reflect_vertex.inc"
 #include "air_metal_vertex_cache.inc"
+#include "air_metal_offsets.inc"
 #include "air_metal_render_create.inc"
 #include "air_metal_render_draw.inc"
 #include "air_metal_copy.inc"

@@ -944,6 +944,8 @@ rwa_render_create_linked(struct rwa_device *device,
       if (render->generated_vertex) ralloc_free(vs);
       goto fail;
    }
+   if (!prepare_filter_offsets(render, fs, why, why_size))
+      goto fail;
    render->fragment_nir = fs;
    nir_shader *fs_prep = prepare_stage_nir(device, fs, &render->finfo, NULL, why, why_size);
    nir_shader *vs_prep = fs_prep && !render->vs_cso

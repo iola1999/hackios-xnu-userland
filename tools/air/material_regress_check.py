@@ -3,7 +3,7 @@
 
 Modes:
   1. Build & run macOS native reference baseline (+ signed arm64e iOS probe):
-     material_regress_check.py --work-dir <dir>
+     material_regress_check.py --work-dir <dir> [--float-source] [--trace-glass]
   2. Compare two dump directories (each containing cases.json and *.bin):
      material_regress_check.py --compare <ref-dir> <test-dir> [--allow-format94-8bit]
 """
@@ -146,7 +146,7 @@ def compare_dirs(ref_dir: Path, test_dir: Path, allow_fmt94_8bit: bool) -> int:
     return 1 if failed else 0
 
 
-def build_and_run_native(work: Path, float_source: bool = False) -> int:
+def build_and_run_native(work: Path, float_source: bool = False, trace_glass: bool = False) -> int:
     work = work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     record = {"commands": [], "inputs": {}, "device_tested": False}
@@ -184,9 +184,20 @@ def build_and_run_native(work: Path, float_source: bool = False) -> int:
 
     ref_dir = work / "native-pixels"
     out = run([work / "macosx-probe", "--metallib", work / "macosx.metallib",
-               "--output", ref_dir] + (["--float-source"] if float_source else []), "native.log")
-    if "cases=22 ok" not in out:
-        raise RuntimeError(f"expected 22 reference cases, got:\n{out}")
+               "--output", ref_dir] + (["--float-source"] if float_source else [])
+              + (["--trace-glass"] if trace_glass else []), "native.log")
+    if "cases=40 ok" not in out:
+        raise RuntimeError(f"expected 40 reference cases, got:\n{out}")
+
+    if trace_glass:
+        traces = json.loads((ref_dir / "cases.json").read_text())["glass_trace"]
+        if {t["name"] for t in traces} != {"glass_sample", "glass_coords"}:
+            raise RuntimeError("missing glass diagnostic attachments")
+        for t in traces:
+            raw = (ref_dir / t["file"]).read_bytes()
+            if (t["format"] != "rgba32f" or len(raw) != 16 * t["width"] * t["height"]
+                    or not all(math.isfinite(v) for (v,) in struct.iter_unpack("<f", raw))):
+                raise RuntimeError(f"invalid glass readback: {t['name']}")
 
     # Self-comparison must pass with 0 mismatches across all reference cases.
     if compare_dirs(ref_dir, ref_dir, allow_fmt94_8bit=False) != 0:
@@ -215,7 +226,7 @@ def build_and_run_native(work: Path, float_source: bool = False) -> int:
         for name in ("macosx.metallib", "iphoneos.metallib", "iphoneos-probe")
     }
     (work / "validation.json").write_text(json.dumps(record, indent=2) + "\n")
-    print("PASS: 22 native material + G3 cases, self-compare ok, negative perturbation caught, signed arm64e iOS probe")
+    print("PASS: 40 native material, addressing and G3 cases, self-compare ok, negative perturbation caught, signed arm64e iOS probe")
     return 0
 
 
@@ -224,17 +235,19 @@ def main() -> int:
     p.add_argument("--work-dir", type=Path, help="output directory for build + macOS native reference")
     p.add_argument("--compare", nargs=2, type=Path, metavar=("REF_DIR", "TEST_DIR"),
                    help="compare two material_regress dump directories")
+    p.add_argument("--trace-glass", action="store_true",
+                   help="record the format 94 sample and coordinates in RGBA32Float attachments")
     p.add_argument("--float-source", action="store_true",
                    help="use an RGBA16Float source pattern when building the native reference")
     p.add_argument("--allow-format94-8bit", action="store_true",
                    help="relax bgr10a2 tolerance to 4/1023 for pre-S6 baseline comparisons")
     args = p.parse_args()
     if args.compare:
-        if args.float_source:
-            p.error("--compare reads the source format from each manifest")
+        if args.float_source or args.trace_glass:
+            p.error("capture options require --work-dir")
         return compare_dirs(args.compare[0], args.compare[1], args.allow_format94_8bit)
     if args.work_dir:
-        return build_and_run_native(args.work_dir, args.float_source)
+        return build_and_run_native(args.work_dir, args.float_source, args.trace_glass)
     p.error("specify --work-dir or --compare")
     return 2
 

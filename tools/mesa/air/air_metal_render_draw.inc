@@ -440,6 +440,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       say(why, why_size, "combined NV12 sampling in a vertex stage is unsupported");
       return -1;
    }
+   if (render->filter_count && !bind_filter_offsets(render, draw, why, why_size))
+      return -1;
    void *fragment_cso = render->fs_cso;
    if (fyuv.mask || fyuv.rgb2p) {
       if (!render->yuv_fs_cso || memcmp(&fyuv, &render->yuv, sizeof(fyuv)) != 0) {

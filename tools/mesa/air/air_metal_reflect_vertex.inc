@@ -1001,7 +1001,14 @@ build_vertex_state(const struct air_shader_info *vinfo,
  * driver steals the NIR it is given, so what this library frees at destroy must be its
  * own copy and not the driver's.
  */
+struct rwa_filter_pair {
+   unsigned texture, sampler;
+};
+
 struct rwa_render {
+   unsigned filter_count, filter_slot;
+   struct rwa_filter_pair *filter_pairs;
+   float *filter_data;
    struct rwa_device *device;
    void *mem_ctx;
 

@@ -45,6 +45,8 @@ bpp_for_format(MTLPixelFormat fmt)
 	case MTLPixelFormatA8Unorm:
 	case MTLPixelFormatR8Unorm:
 		return 1;
+	case MTLPixelFormatRGBA32Float:
+		return 16;
 	case MTLPixelFormatRGBA16Float:
 		return 8;
 	default:
@@ -60,6 +62,7 @@ format_tag(MTLPixelFormat fmt)
 	case MTLPixelFormatBGRA8Unorm_sRGB: return "bgra8_srgb";
 	case MTLPixelFormatRGBA8Unorm_sRGB: return "rgba8_srgb";
 	case MTLPixelFormatRGBA16Float: return "rgba16f";
+	case MTLPixelFormatRGBA32Float: return "rgba32f";
 	case MTLPixelFormatBGR10A2Unorm: return "bgr10a2";
 	default: return "unknown";
 	}
@@ -229,9 +232,69 @@ dump_tex(id<MTLTexture> tex, NSString *outDir, NSString *name,
 	return 0;
 }
 
+/* Change sampler state on one pipeline so nearest filtering and address modes
+ * exercise the same compiled shader as linear filtering. */
+static int
+run_filter_edges(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> queue,
+                 NSString *outDir, NSMutableArray *manifest)
+{
+	id<MTLTexture> dst = make_tex(dev, MTLPixelFormatBGR10A2Unorm, MTLTextureUsageRenderTarget);
+	id<MTLRenderPipelineState> pipeline = make_pipe(dev, lib, @"mr_filter_edges",
+	    MTLPixelFormatBGR10A2Unorm, MTLPixelFormatInvalid, nil);
+	if (!dst || !pipeline) return 2;
+	const unsigned sizes[][2] = {{7,5}, {16,16}, {31,17}};
+	for (unsigned n = 0; n < sizeof(sizes) / sizeof(sizes[0]); n++) {
+		unsigned width = sizes[n][0], height = sizes[n][1];
+		MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
+		    MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];
+		desc.storageMode = MTLStorageModeShared;
+		desc.usage = MTLTextureUsageShaderRead;
+		id<MTLTexture> src = [[dev newTextureWithDescriptor:desc] autorelease];
+		if (!src) return 2;
+		uint8_t bytes[31 * 17 * 4];
+		for (unsigned y = 0; y < height; y++) {
+			for (unsigned x = 0; x < width; x++) {
+				uint8_t *pixel = bytes + 4 * (y * width + x);
+				pixel[0] = (x * 91 + y * 23) & 255;
+				pixel[1] = (x * 31 + y * 73) & 255;
+				pixel[2] = ((x ^ y) & 1) ? 255 : 0;
+				pixel[3] = 255;
+			}
+		}
+		[src replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0
+		         withBytes:bytes bytesPerRow:4 * width];
+		for (NSNumber *address in @[@(MTLSamplerAddressModeClampToEdge), @(MTLSamplerAddressModeRepeat),
+		                            @(MTLSamplerAddressModeMirrorRepeat)]) {
+			for (NSNumber *filter in @[@(MTLSamplerMinMagFilterLinear), @(MTLSamplerMinMagFilterNearest)]) {
+				MTLSamplerDescriptor *sd = [[[MTLSamplerDescriptor alloc] init] autorelease];
+				sd.minFilter = sd.magFilter = filter.unsignedIntegerValue;
+				sd.sAddressMode = sd.tAddressMode = address.unsignedIntegerValue;
+				id<MTLSamplerState> sampler = [[dev newSamplerStateWithDescriptor:sd] autorelease];
+				if (!sampler) return 2;
+				MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+				rp.colorAttachments[0].texture = dst;
+				rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+				rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+				id<MTLCommandBuffer> cb = [queue commandBuffer];
+				id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+				[enc setRenderPipelineState:pipeline];
+				[enc setFragmentTexture:src atIndex:0];
+				[enc setFragmentSamplerState:sampler atIndex:0];
+				[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+				[enc endEncoding];
+				NSString *name = [NSString stringWithFormat:@"edge_%u_%u_wrap%u_filter%u",
+				    width, height, address.unsignedIntValue, filter.unsignedIntValue];
+				if (commit_and_wait(cb, name.UTF8String) || dump_tex(dst, outDir, name, NULL, manifest))
+					return 2;
+			}
+		}
+	}
+	return 0;
+}
+
 static int
 run_suite(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> q,
-          NSString *outDir, NSMutableArray *manifest, MTLPixelFormat sourceFormat)
+          NSString *outDir, NSMutableArray *manifest, MTLPixelFormat sourceFormat, NSMutableArray *traceFiles)
 {
 	MTLSamplerDescriptor *sd = [[[MTLSamplerDescriptor alloc] init] autorelease];
 	sd.minFilter = MTLSamplerMinMagFilterLinear;
@@ -265,9 +328,20 @@ run_suite(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> q,
 		if (!c0 || !c1) return 2;
 		if (glass[i].format == MTLPixelFormatBGRA8Unorm) fill_bgra_pattern(c0, 1);
 		fill_fp16_pattern(c1);
-		id<MTLRenderPipelineState> p = make_pipe(dev, lib, @"mr_glass_fbfetch",
+		BOOL trace = traceFiles != nil && glass[i].format == MTLPixelFormatBGR10A2Unorm;
+		id<MTLTexture> sampled = nil, coordinates = nil;
+		if (trace) {
+			sampled = make_tex(dev, MTLPixelFormatRGBA32Float, rtUsage);
+			coordinates = make_tex(dev, MTLPixelFormatRGBA32Float, rtUsage);
+			if (!sampled || !coordinates) return 2;
+		}
+		id<MTLRenderPipelineState> p = make_pipe(dev, lib, trace ? @"mr_glass_trace" : @"mr_glass_fbfetch",
 		    glass[i].format, MTLPixelFormatRGBA16Float,
 		    ^(MTLRenderPipelineDescriptor *d) {
+			    if (trace) {
+				    d.colorAttachments[2].pixelFormat = sampled.pixelFormat;
+				    d.colorAttachments[3].pixelFormat = coordinates.pixelFormat;
+			    }
 			    d.colorAttachments[0].blendingEnabled = YES;
 			    d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
 			    d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
@@ -284,6 +358,14 @@ run_suite(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> q,
 		rp.colorAttachments[1].texture = c1;
 		rp.colorAttachments[1].loadAction = MTLLoadActionLoad;
 		rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+		if (trace) {
+			rp.colorAttachments[2].texture = sampled;
+			rp.colorAttachments[3].texture = coordinates;
+			for (unsigned attachment = 2; attachment <= 3; attachment++) {
+				rp.colorAttachments[attachment].loadAction = MTLLoadActionDontCare;
+				rp.colorAttachments[attachment].storeAction = MTLStoreActionStore;
+			}
+		}
 		id<MTLCommandBuffer> cb = [q commandBuffer];
 		id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
 		[enc setRenderPipelineState:p];
@@ -292,6 +374,8 @@ run_suite(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> q,
 		[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 		[enc endEncoding];
 		if (commit_and_wait(cb, glass[i].name.UTF8String) != 0) return 2;
+		if (trace && (dump_tex(sampled, outDir, @"glass_sample", NULL, traceFiles) ||
+		              dump_tex(coordinates, outDir, @"glass_coords", NULL, traceFiles))) return 2;
 		if (dump_tex(c0, outDir, [glass[i].name stringByAppendingString:@"_c0"], NULL, manifest) != 0) return 2;
 		if (dump_tex(c1, outDir, [glass[i].name stringByAppendingString:@"_c1"], NULL, manifest) != 0) return 2;
 	}
@@ -592,7 +676,7 @@ run_suite(id<MTLDevice> dev, id<MTLLibrary> lib, id<MTLCommandQueue> q,
 		if (commit_and_wait(cb, "g3_alias_rel_const") != 0) return 2;
 		if (dump_tex(dst, outDir, @"g3_alias_rel_const", NULL, manifest) != 0) return 2;
 	}
-	return 0;
+	return run_filter_edges(dev, lib, q, outDir, manifest);
 }
 
 int
@@ -600,18 +684,20 @@ main(int argc, char **argv)
 {
 	const char *metallib = NULL, *driver = NULL, *output_path = NULL;
 	MTLPixelFormat sourceFormat = MTLPixelFormatBGRA8Unorm;
+	BOOL traceGlass = NO;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--metallib") && i + 1 < argc) metallib = argv[++i];
+		else if (!strcmp(argv[i], "--trace-glass")) traceGlass = YES;
 		else if (!strcmp(argv[i], "--float-source")) sourceFormat = MTLPixelFormatRGBA16Float;
 		else if (!strcmp(argv[i], "--driver") && i + 1 < argc) driver = argv[++i];
 		else if (!strcmp(argv[i], "--output") && i + 1 < argc) output_path = argv[++i];
 		else {
-			fprintf(stderr, "usage: %s --metallib FILE --output DIR [--driver DYLIB] [--float-source]\n", argv[0]);
+			fprintf(stderr, "usage: %s --metallib FILE --output DIR [--driver DYLIB] [--float-source] [--trace-glass]\n", argv[0]);
 			return 2;
 		}
 	}
 	if (!metallib || !output_path) {
-		fprintf(stderr, "usage: %s --metallib FILE --output DIR [--driver DYLIB] [--float-source]\n", argv[0]);
+		fprintf(stderr, "usage: %s --metallib FILE --output DIR [--driver DYLIB] [--float-source] [--trace-glass]\n", argv[0]);
 		return 2;
 	}
 	signal(SIGALRM, deadline);
@@ -662,13 +748,15 @@ main(int argc, char **argv)
 			if (!q) return 2;
 
 			NSMutableArray *manifest = [NSMutableArray array];
-			int rc = run_suite(dev, lib, q, outDir, manifest, sourceFormat);
+			NSMutableArray *traceFiles = traceGlass ? [NSMutableArray array] : nil;
+			int rc = run_suite(dev, lib, q, outDir, manifest, sourceFormat, traceFiles);
 			if (rc != 0) return rc;
 
 			NSDictionary *doc = @{
 				@"device": dev.name ?: @"unknown",
 				@"class": @(object_getClassName(dev)),
 				@"cases": manifest,
+				@"glass_trace": traceFiles ?: @[],
 				@"pattern_format": @(format_tag(sourceFormat)),
 			};
 			NSData *json = [NSJSONSerialization dataWithJSONObject:doc
