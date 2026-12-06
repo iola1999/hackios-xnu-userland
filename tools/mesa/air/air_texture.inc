@@ -842,6 +842,9 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
                return false;
          }
       } else {
+         unsigned required = t.no_offset ? 2 : 4;
+         if (arg > in->num_operands || in->num_operands - arg < required)
+            return air_error(c, "intrinsic: incomplete sample arguments");
          if (!t.no_offset) {
             if (!tex_flag(c, in, arg, &has_offset))
                return false;
@@ -853,7 +856,10 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
             return false;
          arg++;
          level = air_get_ssa(c, in->operands[arg++]);
-         min_lod = air_get_ssa(c, in->operands[arg++]);
+         if (arg < in->num_operands)
+            min_lod = air_get_ssa(c, in->operands[arg++]);
+         else if (in->base.type->kind != AIR_TYPE_STRUCT)
+            min_lod = nir_imm_float(&c->b, 0);
          if (!level || !min_lod)
             return false;
       }
@@ -988,4 +994,3 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    set_tex_result(c, in, res);
    return true;
 }
-

@@ -68,6 +68,39 @@ md_other_code(unsigned code)
 }
 
 static bool
+read_old_md_node(struct reader *r, const struct air_bs_entry *e)
+{
+   if (e->num_ops % 2)
+      return fail(r, "METADATA_OLD_NODE without type/value pairs");
+   struct air_md *md = new_md(r, AIR_MD_NODE);
+   md->code = METADATA_OLD_NODE;
+   md->num_ops = e->num_ops / 2;
+   md->ops = rzalloc_array(r->m, struct air_md *, MAX2(md->num_ops, 1));
+   md->pending = rzalloc_array(r->m, unsigned, MAX2(md->num_ops, 1));
+   for (unsigned i = 0; i < md->num_ops; i++) {
+      const struct air_type *t = type_by_id(r, e->ops[i * 2]);
+      if (!t)
+         return false;
+      uint64_t id = e->ops[i * 2 + 1];
+      if (t->kind == AIR_TYPE_VOID)
+         continue;
+      if (id >= UINT32_MAX)
+         return fail(r, "METADATA_OLD_NODE operand id is out of range");
+      if (t->kind == AIR_TYPE_METADATA) {
+         md->pending[i] = id + 1;
+      } else {
+         /* Inline values do not consume another metadata id. */
+         struct air_md *value = rzalloc(r->m, struct air_md);
+         value->kind = AIR_MD_VALUE;
+         value->value_type = t;
+         value->value_id = id;
+         md->ops[i] = value;
+      }
+   }
+   return true;
+}
+
+static bool
 read_metadata_block(struct reader *r)
 {
    unsigned first = r->num_md;
@@ -146,6 +179,9 @@ read_metadata_block(struct reader *r)
       case METADATA_GLOBAL_DECL_ATTACHMENT:
          break; /* for lazy loading and global attachments; nothing AIR needs */
       case METADATA_OLD_NODE:
+         if (!read_old_md_node(r, &e))
+            return false;
+         break;
       case METADATA_OLD_FN_NODE:
       case METADATA_ARG_LIST:
          return fail(r, "unsupported metadata record %u", e.id);
@@ -185,9 +221,17 @@ resolve_md_values(struct reader *r, unsigned first)
 {
    for (unsigned i = first; i < r->num_md; i++) {
       struct air_md *md = r->md[i];
-      if (md->kind == AIR_MD_VALUE && !md->value)
-         if (!(md->value = value_by_id(r, md->value_id)))
-            return false;
+      if (md->kind == AIR_MD_VALUE && !md->value &&
+          !(md->value = value_by_id(r, md->value_id)))
+         return false;
+      if (md->kind == AIR_MD_NODE && md->code == METADATA_OLD_NODE) {
+         for (unsigned k = 0; k < md->num_ops; k++) {
+            struct air_md *op = md->ops[k];
+            if (op && op->kind == AIR_MD_VALUE && !op->value &&
+                !(op->value = value_by_id(r, op->value_id)))
+               return false;
+         }
+      }
    }
    return true;
 }
@@ -228,4 +272,3 @@ read_metadata_kind_block(struct reader *r)
       }
    }
 }
-

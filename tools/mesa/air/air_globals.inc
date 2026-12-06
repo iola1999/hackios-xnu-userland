@@ -112,6 +112,31 @@ plan_constant_array(struct air_ctx *c, const struct air_global *g, struct air_gl
    return true;
 }
 
+static unsigned
+add_inline_sampler(struct air_ctx *c, const char *name, uint64_t word)
+{
+   unsigned next = 0;
+   const struct air_stitched_kernel *kernel = c->options ? c->options->kernel : NULL;
+   for (unsigned k = 0; kernel && k < kernel->num_inputs; k++)
+      if (kernel->inputs[k].kind == AIR_STITCH_SAMPLER)
+         next = MAX2(next, kernel->inputs[k].binding + 1);
+   struct air_shader_info *info = c->info;
+   for (unsigned k = 0; k < info->num_resources; k++)
+      if (info->resources[k].kind == AIR_RESOURCE_SAMPLER)
+         next = MAX2(next, info->resources[k].index + 1);
+
+   info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
+                              info->num_resources + 1);
+   info->resources[info->num_resources++] = (struct air_resource) {
+      .kind = AIR_RESOURCE_SAMPLER, .index = next, .read = true,
+      .param = ~0u, .name = name,
+      .inline_sampler = true, .sampler_state = word,
+      .sampler = air_decode_sampler_state(word),
+      .raster_order_group = -1, .argbuf_set = ~0u, .argbuf_id = ~0u,
+   };
+   return next;
+}
+
 static void
 plan_globals(struct air_ctx *c)
 {
@@ -146,34 +171,11 @@ plan_globals(struct air_ctx *c)
           * goes after the API's samplers, and the runtime creates the sampler
           * from the state word (docs/air.md section 7.7).
           */
-         unsigned next = 0;
-         const struct air_stitched_kernel *kernel = c->options ? c->options->kernel : NULL;
-         for (unsigned k = 0; kernel && k < kernel->num_inputs; k++)
-            if (kernel->inputs[k].kind == AIR_STITCH_SAMPLER)
-               next = MAX2(next, kernel->inputs[k].binding + 1);
-         for (unsigned k = 0; k < c->info->num_resources; k++)
-            if (c->info->resources[k].kind == AIR_RESOURCE_SAMPLER)
-               next = MAX2(next, c->info->resources[k].index + 1);
-         pl->class = AIR_PTR_SAMPLER;
-         pl->binding = next;
-
          uint64_t word = 0;
          if (!inline_sampler_word(c, g, &word))
             return;
-         struct air_shader_info *info = c->info;
-         info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
-                                    info->num_resources + 1);
-         info->resources[info->num_resources++] = (struct air_resource) {
-            .kind = AIR_RESOURCE_SAMPLER, .index = next, .read = true,
-            .param = ~0u, .name = name,
-            .inline_sampler = true, .sampler_state = word,
-            .sampler = air_decode_sampler_state(word),
-            /* not through add_resource, so the "no group" value has to be
-             * written here: a zeroed field would read as group 0, and a zeroed
-             * argbuf_set as "member 0 of the set at Metal index 0" */
-            .raster_order_group = -1,
-            .argbuf_set = ~0u, .argbuf_id = ~0u,
-         };
+         pl->class = AIR_PTR_SAMPLER;
+         pl->binding = add_inline_sampler(c, name, word);
       } else if (g->addrspace == 2 && g->is_const && g->init && numeric_array(g->value_type)) {
          if (!plan_constant_array(c, g, pl))
             return;

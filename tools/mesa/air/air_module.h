@@ -248,7 +248,7 @@ struct air_md {
    enum air_md_kind kind;
    unsigned id;
    bool distinct;
-   unsigned code;            /* OTHER: the record code */
+   unsigned code;            /* original record code for OTHER and legacy nodes */
    const char *str;          /* STRING (not NUL-safe: see len) */
    unsigned len;
    struct air_value *value;  /* VALUE */
@@ -268,7 +268,7 @@ struct air_named_md {
 
 struct air_module {
    void *mem_ctx;
-   unsigned version;               /* MODULE_CODE_VERSION: 2 = relative ids + strtab */
+   unsigned version;               /* 1 = relative ids, 2 adds a string table */
    const char *identification;
    const char *triple;
    const char *datalayout;

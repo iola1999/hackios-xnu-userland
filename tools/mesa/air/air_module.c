@@ -5,9 +5,9 @@
 
 /*
  * Bitcode records -> struct air_module. The record layouts are those LLVM
- * has written since the 4.0/5.0 days (string table, relative value ids,
- * explicit types on loads, GEPs and calls), which is what Apple's
- * metalfe-31001 emits: typed pointers, MODULE_CODE_VERSION 2.
+ * uses for relative value ids and explicit types on loads, GEPs and calls.
+ * Module version 1 names values in VALUE_SYMTAB; version 2 prefixes global
+ * and function records with string-table references.
  */
 
 #include "air_module.h"
@@ -112,6 +112,7 @@ enum {
    FUNC_CODE_DECLAREBLOCKS = 1,
    FUNC_CODE_INST_BINOP = 2,
    FUNC_CODE_INST_CAST = 3,
+   FUNC_CODE_INST_GEP_OLD = 4,
    FUNC_CODE_INST_SELECT = 5,
    FUNC_CODE_INST_EXTRACTELT = 6,
    FUNC_CODE_INST_INSERTELT = 7,
@@ -128,6 +129,7 @@ enum {
    FUNC_CODE_INST_INSERTVAL = 27,
    FUNC_CODE_INST_CMP2 = 28,
    FUNC_CODE_INST_VSELECT = 29,
+   FUNC_CODE_INST_INBOUNDS_GEP_OLD = 30,
    FUNC_CODE_DEBUG_LOC_AGAIN = 33,
    FUNC_CODE_INST_CALL = 34,
    FUNC_CODE_DEBUG_LOC = 35,
@@ -628,19 +630,26 @@ static bool
 read_globalvar(struct reader *r, const struct air_bs_entry *e)
 {
    struct air_module *m = r->m;
-   if (r->m->version < 2)
-      return fail(r, "module version %u: only bitcode with a string table is read", m->version);
-   if (e->num_ops < 8)
+   unsigned prefix = m->version == 1 ? 0 : 2;
+   if (!m->version)
+      return fail(r, "module version 0: absolute value ids are not supported");
+   if (e->num_ops < prefix + 6)
       return fail(r, "GLOBALVAR too short");
+   const uint64_t *ops = e->ops + prefix;
+   unsigned n = e->num_ops - prefix;
+   if (ops[4] > 32)
+      return fail(r, "GLOBALVAR alignment is out of range");
 
    struct air_global *g = rzalloc(m, struct air_global);
    g->base.kind = AIR_VALUE_GLOBAL;
-   g->strtab_offset = e->ops[0];
-   g->strtab_size = e->ops[1];
-   const struct air_type *t = type_by_id(r, e->ops[2]);
+   if (prefix) {
+      g->strtab_offset = e->ops[0];
+      g->strtab_size = e->ops[1];
+   }
+   const struct air_type *t = type_by_id(r, ops[0]);
    if (!t)
       return false;
-   uint64_t flags = e->ops[3];
+   uint64_t flags = ops[1];
    g->is_const = flags & 1;
    if (flags & 2) {
       g->value_type = t;
@@ -652,19 +661,19 @@ read_globalvar(struct reader *r, const struct air_bs_entry *e)
       g->addrspace = t->addrspace;
    }
    g->base.type = pointer_to(r, g->value_type, g->addrspace);
-   g->init_id = e->ops[4];
-   g->linkage = e->ops[5];
-   g->align = e->ops[6] ? 1u << (e->ops[6] - 1) : 0;
-   if (e->ops[7]) {
-      if (e->ops[7] - 1 >= m->num_section_names)
-         return fail(r, "GLOBALVAR names section %" PRIu64, e->ops[7] - 1);
-      g->section = m->section_names[e->ops[7] - 1];
+   g->init_id = ops[2];
+   g->linkage = ops[3];
+   g->align = ops[4] ? 1u << (ops[4] - 1) : 0;
+   if (ops[5]) {
+      if (ops[5] - 1 >= m->num_section_names)
+         return fail(r, "GLOBALVAR names section %" PRIu64, ops[5] - 1);
+      g->section = m->section_names[ops[5] - 1];
    }
-   if (e->num_ops > 10)
-      g->unnamed_addr = e->ops[10];
-   if (e->num_ops > 11)
-      g->externally_initialized = e->ops[11];
-   if (e->num_ops > 9 && e->ops[9])
+   if (n > 8)
+      g->unnamed_addr = ops[8];
+   if (n > 9)
+      g->externally_initialized = ops[9];
+   if (n > 7 && ops[7])
       return fail(r, "thread-local global");
 
    m->globals = reralloc(m, m->globals, struct air_global *, m->num_globals + 1);
@@ -677,16 +686,23 @@ static bool
 read_function_record(struct reader *r, const struct air_bs_entry *e)
 {
    struct air_module *m = r->m;
-   if (m->version < 2)
-      return fail(r, "module version %u: only bitcode with a string table is read", m->version);
-   if (e->num_ops < 8)
+   unsigned prefix = m->version == 1 ? 0 : 2;
+   if (!m->version)
+      return fail(r, "module version 0: absolute value ids are not supported");
+   if (e->num_ops < prefix + 6)
       return fail(r, "FUNCTION too short");
+   const uint64_t *ops = e->ops + prefix;
+   unsigned n = e->num_ops - prefix;
+   if (ops[5] > 32)
+      return fail(r, "FUNCTION alignment is out of range");
 
    struct air_function *f = rzalloc(m, struct air_function);
    f->base.kind = AIR_VALUE_FUNCTION;
-   f->strtab_offset = e->ops[0];
-   f->strtab_size = e->ops[1];
-   const struct air_type *t = type_by_id(r, e->ops[2]);
+   if (prefix) {
+      f->strtab_offset = e->ops[0];
+      f->strtab_size = e->ops[1];
+   }
+   const struct air_type *t = type_by_id(r, ops[0]);
    if (!t)
       return false;
    if (t->kind == AIR_TYPE_POINTER && t->elem)
@@ -694,21 +710,21 @@ read_function_record(struct reader *r, const struct air_bs_entry *e)
    if (t->kind != AIR_TYPE_FUNCTION)
       return fail(r, "FUNCTION record of a non-function type");
    f->fn_type = t;
-   unsigned as = e->num_ops > 18 ? e->ops[18] : 0;
+   unsigned as = n > 16 ? ops[16] : 0;
    f->base.type = pointer_to(r, t, as);
-   f->cc = e->ops[3];
-   f->is_declaration = e->ops[4];
-   f->linkage = e->ops[5];
-   f->paramattr = e->ops[6];
-   f->align = e->ops[7] ? 1u << (e->ops[7] - 1) : 0;
-   if (e->ops[8]) {
-      if (e->ops[8] - 1 >= m->num_section_names)
-         return fail(r, "FUNCTION names section %" PRIu64, e->ops[8] - 1);
-      f->section = m->section_names[e->ops[8] - 1];
+   f->cc = ops[1];
+   f->is_declaration = ops[2];
+   f->linkage = ops[3];
+   f->paramattr = ops[4];
+   f->align = ops[5] ? 1u << (ops[5] - 1) : 0;
+   if (n > 6 && ops[6]) {
+      if (ops[6] - 1 >= m->num_section_names)
+         return fail(r, "FUNCTION names section %" PRIu64, ops[6] - 1);
+      f->section = m->section_names[ops[6] - 1];
    }
-   if (e->num_ops > 11)
-      f->unnamed_addr = e->ops[11];
-   if (e->num_ops > 16 && e->ops[16])
+   if (n > 9)
+      f->unnamed_addr = ops[9];
+   if (n > 14 && ops[14])
       return fail(r, "function with a personality");
 
    f->num_args = t->num_members;
@@ -727,6 +743,29 @@ read_function_record(struct reader *r, const struct air_bs_entry *e)
 #include "air_module_function.inc"
 
 /* -- the module block --------------------------------------------------- */
+
+static bool
+read_module_vst(struct reader *r)
+{
+   for (;;) {
+      struct air_bs_entry e = air_bs_next(&r->bs);
+      if (e.kind == AIR_BS_END_BLOCK)
+         return true;
+      if (e.kind != AIR_BS_RECORD)
+         return check_bs(r) && fail(r, "module symbol table ends early");
+      unsigned first_char = e.id == VST_CODE_ENTRY ? 1 : e.id == VST_CODE_FNENTRY ? 2 : 0;
+      if (!first_char)
+         continue;
+      if (e.num_ops <= first_char)
+         return fail(r, "module symbol table entry has no name");
+      if (e.ops[0] >= r->num_values)
+         return fail(r, "module symbol table value %" PRIu64 " out of range", e.ops[0]);
+      struct air_value *v = value_by_id(r, e.ops[0]);
+      if (!v)
+         return false;
+      v->name = air_bs_ops_to_string(r->m, e.ops + first_char, e.num_ops - first_char);
+   }
+}
 
 static bool
 read_module_block(struct reader *r)
@@ -757,6 +796,14 @@ read_module_block(struct reader *r)
          case METADATA_KIND_BLOCK_ID:
             air_bs_enter(&r->bs, e.id);
             ok = read_metadata_kind_block(r);
+            break;
+         case VALUE_SYMTAB_BLOCK_ID:
+            if (m->version == 1) {
+               air_bs_enter(&r->bs, e.id);
+               ok = read_module_vst(r);
+            } else {
+               ok = air_bs_skip_block(&r->bs);
+            }
             break;
          case FUNCTION_BLOCK_ID:
             if (!module_md_resolved) {
@@ -947,15 +994,17 @@ air_module_read(void *mem_ctx, const void *data, size_t size, const char **error
       goto out;
    }
 
-   /* the string table comes after the module, so names come last */
-   for (unsigned i = 0; i < m->num_globals; i++)
-      if (!(m->globals[i]->base.name =
-               strtab_name(&r, m->globals[i]->strtab_offset, m->globals[i]->strtab_size)))
-         goto out;
-   for (unsigned i = 0; i < m->num_functions; i++)
-      if (!(m->functions[i]->base.name =
-               strtab_name(&r, m->functions[i]->strtab_offset, m->functions[i]->strtab_size)))
-         goto out;
+   if (m->version >= 2) {
+      /* The string table comes after the module. */
+      for (unsigned i = 0; i < m->num_globals; i++)
+         if (!(m->globals[i]->base.name =
+                  strtab_name(&r, m->globals[i]->strtab_offset, m->globals[i]->strtab_size)))
+            goto out;
+      for (unsigned i = 0; i < m->num_functions; i++)
+         if (!(m->functions[i]->base.name =
+                  strtab_name(&r, m->functions[i]->strtab_offset, m->functions[i]->strtab_size)))
+            goto out;
+   }
 
 out:
    if (m->error[0]) {

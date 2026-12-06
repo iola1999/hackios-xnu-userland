@@ -190,17 +190,24 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
          in->flags = take(&rc);
       break;
    }
+   case FUNC_CODE_INST_GEP_OLD:
+   case FUNC_CODE_INST_INBOUNDS_GEP_OLD:
    case FUNC_CODE_INST_GEP: {
-      bool inbounds = take(&rc) & 1;
-      const struct air_type *src = type_by_id(r, take(&rc));
+      bool explicit_type = e->id == FUNC_CODE_INST_GEP;
+      bool inbounds = explicit_type ? (take(&rc) & 1) : e->id == FUNC_CODE_INST_INBOUNDS_GEP_OLD;
+      const struct air_type *src = explicit_type ? type_by_id(r, take(&rc)) : NULL;
       unsigned ids[64], n = 0;
       while (more(&rc) && n < ARRAY_SIZE(ids))
          ids[n++] = take_value_type(r, &rc);
-      if (!src || n == 0 || more(&rc))
+      if (n == 0 || more(&rc))
          return fail(r, "GEP of %u operands", n);
       const struct air_type *pt = type_of_id(r, ids[0]);
       if (!pt)
          return false;
+      if (!explicit_type && pt->kind == AIR_TYPE_POINTER)
+         src = pt->elem;
+      if (!src)
+         return fail(r, "GEP without source type");
       in = new_inst(r, AIR_OP_GEP, NULL, n);
       memcpy(in->operand_ids, ids, n * sizeof(unsigned));
       in->inbounds = inbounds;
@@ -736,4 +743,3 @@ read_function_block(struct reader *r)
    r->cur_fn = NULL;
    return true;
 }
-

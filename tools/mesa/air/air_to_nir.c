@@ -260,6 +260,7 @@ ret_member_is_number(const struct air_type *m)
 }
 
 static struct air_val *air_constant_val(struct air_ctx *c, const struct air_constant *k);
+static unsigned add_inline_sampler(struct air_ctx *c, const char *name, uint64_t word);
 
 struct air_val *
 air_get(struct air_ctx *c, const struct air_value *v)
@@ -452,7 +453,29 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
       return v;
    }
 
-   case AIR_CONST_EXPR:
+   case AIR_CONST_EXPR: {
+      const struct air_type *type = k->base.type;
+      if (k->expr_op == AIR_OP_CAST && k->expr_sub == AIR_CAST_INTTOPTR &&
+          k->num_operands == 1 && type->kind == AIR_TYPE_POINTER &&
+          type->addrspace == 2 && type->elem && type->elem->opaque &&
+          type->elem->name && !strcmp(type->elem->name, "struct._sampler_t")) {
+         const uint64_t tag = 1ull << 63;
+         uint64_t word;
+         if (!air_const_uint(k->operands[0], &word) || (word & ~0xfffffull) != tag)
+            return air_error(c, "instruction: unsupported legacy sampler state"), NULL;
+         /* The immediate has no LOD limit fields. Use Metal's defaults. */
+         word |= 0x7bffull << 40;
+         struct air_ptr p = { .class = AIR_PTR_SAMPLER };
+         for (unsigned i = 0; i < c->info->num_resources; i++) {
+            const struct air_resource *r = &c->info->resources[i];
+            if (r->inline_sampler && r->sampler_state == word) {
+               p.binding = r->index;
+               return air_val_ptr(c, p);
+            }
+         }
+         p.binding = add_inline_sampler(c, "legacy_inline_sampler", word);
+         return air_val_ptr(c, p);
+      }
       /* with opaque pointers the only constant expression left in the corpus
        * is a pointer bitcast, which is the pointer itself
        */
@@ -510,6 +533,7 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
          return air_val_ptr(c, p);
       }
       return air_error(c, "instruction: constant expression %u", k->expr_op), NULL;
+   }
    }
    return air_error(c, "instruction: constant kind %u", k->ckind), NULL;
 }
