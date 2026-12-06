@@ -53,10 +53,12 @@ extern char *os_log_copy_decorated_message(os_log_type_t type, os_log_message_t 
  * mediaanalysisd's "exception=" is followed by "Error loading file:", "Error mapping file:"
  * or "MMapped data not available" instead of <private>.
  */
+#ifndef OSLOG_MASK_PRIVATE
 #define CACHE_BASE 0x180000000UL          /* where the shared cache was built to be, before the slide */
 #define TRACE_PRIVACY_BYTE 0x1ecca1ce0UL  /* libsystem_trace's tools-privacy byte, 23G90 */
 
 extern const void *_dyld_get_shared_cache_range(size_t *length);
+#endif
 
 static _Atomic unsigned said;
 static os_log_hook_t previous;
@@ -165,6 +167,7 @@ forward(os_log_type_t type, os_log_message_t message)
 	emit(tag, text);
 }
 
+#ifndef OSLOG_MASK_PRIVATE
 static void
 unlock_private_log(void)
 {
@@ -189,6 +192,7 @@ unlock_private_log(void)
 	*byte = 1;
 	say("oslog: trace privacy byte set; private payloads serialize");
 }
+#endif
 
 #ifndef OSLOG_LEVEL
 #define OSLOG_LEVEL OS_LOG_TYPE_DEFAULT	/* compile with -DOSLOG_LEVEL=OS_LOG_TYPE_DEBUG for DEBUG coverage */
@@ -197,7 +201,9 @@ unlock_private_log(void)
 __attribute__((constructor)) static void
 oslog_start(void)
 {
+#ifndef OSLOG_MASK_PRIVATE
 	unlock_private_log();
+#endif
 	previous = os_log_set_hook(OSLOG_LEVEL, ^(os_log_type_t type, os_log_message_t message) {
 		if (previous != NULL)
 			previous(type, message);

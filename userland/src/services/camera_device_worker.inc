@@ -347,6 +347,32 @@ flash_wait_for_exposure(struct flash_meter *meter, const struct isp *isp, const 
 	    (f->exposure_lines != meter->lines || f->gain != meter->gain);
 }
 
+static kern_return_t
+worker_set_realtime(const mach_timebase_info_data_t *tb, uint32_t fps_milli)
+{
+	if (tb == NULL || tb->numer == 0 || tb->denom == 0) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	uint64_t period_ns = fps_milli >= 1000u ? (1000000000000ULL / fps_milli) : 33333333ULL;
+	if (period_ns < 8000000ULL) {
+		period_ns = 8000000ULL;
+	} else if (period_ns > 50000000ULL) {
+		period_ns = 50000000ULL;
+	}
+	uint64_t period = (period_ns * tb->denom) / tb->numer;
+	thread_time_constraint_policy_data_t policy = {
+		.period = (uint32_t)period,
+		.computation = (uint32_t)((period * 2ULL) / 3ULL),
+		.constraint = (uint32_t)((period * 9ULL) / 10ULL),
+		.preemptible = TRUE,
+	};
+	mach_port_t self = mach_thread_self();
+	kern_return_t kr = thread_policy_set(self, THREAD_TIME_CONSTRAINT_POLICY,
+	    (thread_policy_t)&policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+	mach_port_deallocate(mach_task_self(), self);
+	return kr;
+}
+
 static void *
 worker(void *context)
 {
@@ -398,6 +424,10 @@ worker(void *context)
 	int ae_trace_torch = -1;
 
 	mach_timebase_info(&tb);
+	kern_return_t rt_kr = worker_set_realtime(&tb, profile.fps_milli);
+	if (rt_kr != KERN_SUCCESS) {
+		say("worker: realtime policy failed (%d)", (int)rt_kr);
+	}
 	isp_init(&isp);
 	/*
 	 * The rigging's orientation switches, once a stream start (camera_device_orient.inc): the front

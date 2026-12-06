@@ -72,6 +72,7 @@ struct iris_decode_frame {
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <VideoToolbox/VideoToolbox.h>
+#include <dlfcn.h>
 
 /* VT passes a borrowed context handle and a pointer-sized integer frame token.
  * Neither has a CF object header; return each frame token unchanged to VT.
@@ -1072,10 +1073,17 @@ register_iris_videotoolbox_decoders(void)
 }
 
 #ifndef IRIS_VT_HOST_TEST
+#include "vcphevc_register.inc"
+
 __attribute__((constructor))
 static void
 iris_plugin_init(void)
 {
 	register_iris_videotoolbox_decoders();
+	const char *missing = NULL;
+	int st = annibale_register_vcphevc_encoder(&missing);
+	if (missing == NULL) {
+		iris_plugin_log("iris_vt: registered VCPHEVC software encoder for 'hvc1' (%d)\n", st);
+	}
 }
 #endif

@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -162,9 +163,12 @@ number(int value)
 /* Callback state remains allocated until process exit. */
 struct service {
 	CFMutableDictionaryRef properties;
+	dispatch_semaphore_t opened_sem;
 	uint32_t sensor_event_type;
 	_Atomic bool opened;
 };
+
+static dispatch_queue_t hid_callback_queue;
 
 static CFTypeRef
 service_copy_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key)
@@ -244,7 +248,9 @@ service_set_property(__unused void *target, void *refcon, __unused IOHIDServiceC
     }
     if (key && value && CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&
         CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value)) {
-        srv->opened = true;
+        if (!atomic_exchange(&srv->opened, true) && srv->opened_sem) {
+            dispatch_semaphore_signal(srv->opened_sem);
+        }
         say("input26: DeviceOpenedByEventSystem service=%p\n", (void *)service);
     }
     if (key && value && CFEqual(key, CFSTR("TouchDetectionMode")) && CFGetTypeID(value) == CFNumberGetTypeID()) {
@@ -296,7 +302,10 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
 	CFNumberRef page_number = number(page), usage_number = number(usage), zero = number(0);
 	CFArrayRef pairs;
 
-    if (!made || !properties || !pair || !name || !page_number || !usage_number || !zero) {
+    if (made) {
+        made->opened_sem = dispatch_semaphore_create(0);
+    }
+    if (!made || !made->opened_sem || !properties || !pair || !name || !page_number || !usage_number || !zero) {
         say("input26: cannot allocate service properties for %s\n", product);
         if (properties) CFRelease(properties);
         if (pair) CFRelease(pair);
@@ -304,7 +313,10 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
         if (page_number) CFRelease(page_number);
         if (usage_number) CFRelease(usage_number);
         if (zero) CFRelease(zero);
-        if (made) free(made);
+        if (made) {
+            if (made->opened_sem) dispatch_release(made->opened_sem);
+            free(made);
+        }
         return NULL;
     }
 	CFDictionarySetValue(pair, CFSTR("DeviceUsagePage"), page_number);
@@ -318,6 +330,7 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
         CFRelease(page_number);
         CFRelease(usage_number);
         CFRelease(zero);
+        dispatch_release(made->opened_sem);
         free(made);
         return NULL;
     }
@@ -352,6 +365,7 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
         CFNumberRef top = number(1);
         if (!top) {
             CFRelease(properties);
+            dispatch_release(made->opened_sem);
             free(made);
             return NULL;
         }
@@ -362,18 +376,24 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
     if (service == NULL) {
         say("input26: registration failed for %s\n", product);
         CFRelease(properties);
+        dispatch_release(made->opened_sem);
         free(made);
         return NULL;
     }
-    int max_polls = require_open ? 20 : 5;
-    for (int tenths = 0; tenths < max_polls && !made->opened; tenths++) {
-        usleep(100000);
+    int64_t wait_ms = require_open ? 2000 : 500;
+    if (!atomic_load(&made->opened)) {
+        dispatch_semaphore_wait(made->opened_sem,
+            dispatch_time(DISPATCH_TIME_NOW, wait_ms * NSEC_PER_MSEC));
     }
-    if (!made->opened && require_open) {
-        say("input26: event server did not open %s after %d polls\n", product, max_polls);
+    if (!atomic_load(&made->opened) && require_open) {
+        say("input26: event server did not open %s after %lld ms\n", product, (long long)wait_ms);
         IOHIDVirtualServiceClientRemove(service);
+        if (hid_callback_queue) {
+            dispatch_sync(hid_callback_queue, ^{});
+        }
         CFRelease(service);
         CFRelease(properties);
+        dispatch_release(made->opened_sem);
         free(made);
         return NULL;
     }
@@ -735,28 +755,38 @@ input_run(void)
         say("input26: cannot create HID client\n");
         return 1;
     }
-    dispatch_queue_t queue = dispatch_queue_create("annibale.input", NULL);
-    if (!queue) {
+    dispatch_queue_attr_t hid_attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+        QOS_CLASS_USER_INTERACTIVE, 0);
+    dispatch_queue_t hid_queue = dispatch_queue_create("annibale.input.hid", hid_attr);
+    dispatch_queue_t sensor_queue = dispatch_queue_create("annibale.input.sensors", DISPATCH_QUEUE_SERIAL);
+    if (!hid_queue || !sensor_queue) {
+        if (hid_queue) dispatch_release(hid_queue);
+        if (sensor_queue) dispatch_release(sensor_queue);
         CFRelease(client);
         return 1;
     }
-    IOHIDEventSystemClientScheduleWithDispatchQueue(client, queue);
+    hid_callback_queue = hid_queue;
+    IOHIDEventSystemClientScheduleWithDispatchQueue(client, hid_queue);
     screen = make_service(client, "Annibale touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
     if (!screen) {
-        IOHIDEventSystemClientUnscheduleFromDispatchQueue(client, queue);
-        dispatch_release(queue);
+        IOHIDEventSystemClientUnscheduleFromDispatchQueue(client, hid_queue);
+        hid_callback_queue = NULL;
+        dispatch_release(sensor_queue);
+        dispatch_release(hid_queue);
         CFRelease(client);
         return 1;
     }
     buttons = make_service(client, "Annibale buttons", HID_PAGE_CONSUMER, HID_USAGE_CONSUMER_CONTROL, false);
     if (!buttons) {
-        IOHIDEventSystemClientUnscheduleFromDispatchQueue(client, queue);
-        dispatch_release(queue);
+        IOHIDEventSystemClientUnscheduleFromDispatchQueue(client, hid_queue);
+        hid_callback_queue = NULL;
+        dispatch_release(sensor_queue);
+        dispatch_release(hid_queue);
         CFRelease(client);
         return 1;
     }
     prox_service = make_service_ext(client, "Annibale proximity sensor", HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_PROXIMITY, false, false);
-    start_sensors_poller(queue, client, prox_service);
+    start_sensors_poller(sensor_queue, client, prox_service);
     say("input26: services registered (prox=%p, ALS pending a real source); reading %s\n", (void *)prox_service, ANNIBALE_TOUCH_DEVICE);
     device = open(ANNIBALE_TOUCH_DEVICE, O_RDONLY);
     if (device < 0) {

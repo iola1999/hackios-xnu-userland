@@ -27,7 +27,9 @@ int fake_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp,
     snprintf(lines[says++], sizeof(lines[0]), "%s", (const char *)newp);
     return 0;
 }
+#ifndef OSLOG_MASK_PRIVATE
 const void *fake_cache_range(size_t *length) { *length = 0; return NULL; }
+#endif
 #define sysctlbyname fake_sysctlbyname
 #define _dyld_get_shared_cache_range fake_cache_range
 #define os_log_set_hook fake_set_hook
@@ -55,6 +57,12 @@ char *fake_copy_decorated(os_log_type_t type, os_log_message_t message) {
     return d;
 }
 int main(void) {
+#ifdef OSLOG_MASK_PRIVATE
+    assert(says == 1 && hook != NULL);
+    assert(!strcmp(lines[0], "oslog: forwarding this process's os_log messages"));
+    hook(OS_LOG_TYPE_ERROR, (os_log_message_t)"[com.apple.telephony:boot.ctrl]\t<private>");
+    assert(says == 2 && !strcmp(lines[1], "oslog error: [com.apple.telephony:boot.ctrl] <private>"));
+#else
     assert(says == 2 && hook != NULL);
     assert(!strcmp(lines[0], "oslog: no shared cache range found; private payloads stay masked"));
     assert(!strcmp(lines[1], "oslog: forwarding this process's os_log messages"));
@@ -72,6 +80,7 @@ int main(void) {
     hook(OS_LOG_TYPE_DEFAULT, (os_log_message_t)"[com.apple.telephony.abm:bbu]\t3:and more");
     assert(says == 7 && !strcmp(lines[5], "oslog default: [com.apple.telephony.abm:bbu] 3:done"));
     assert(!strcmp(lines[6], "oslog: line limit reached, later messages are not forwarded"));
+#endif
     for (int i = 0; i < says; i++) puts(lines[i]);
     return 0;
 }
@@ -84,10 +93,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix='oslogwatch-') as temporary:
         cfile, binary = Path(temporary) / 'test.c', Path(temporary) / 'test'
         cfile.write_text(source)
-        subprocess.run(compiler + ['-fblocks', '-Wall', '-Wextra', '-Werror', str(cfile), '-o', str(binary)], check=True)
-        result = subprocess.run([str(binary)], capture_output=True, text=True)
-        assert result.returncode == 0, result.stdout + result.stderr
-        print(result.stdout, end='')
+        for flags in ([], ['-DOSLOG_MASK_PRIVATE']):
+            subprocess.run(compiler + flags + ['-fblocks', '-Wall', '-Wextra', '-Werror',
+                                               str(cfile), '-o', str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
 
 
 if __name__ == '__main__':

@@ -102,6 +102,8 @@ struct proc_threadinfo {
 };
 
 #define ANNSH_POLL_US            250000
+#define ANNSH_BURST_POLL_US      5000
+#define ANNSH_BURST_SECONDS      2.0
 #define ANNSH_LIMIT_SECONDS      120     /* bounds a single command */
 #define ANNSH_MAX_PIDS           2048
 #define ANNSH_MAX_THREADS        1024
@@ -977,13 +979,15 @@ main(void)
 	}
 	done = strtoull(value, NULL, 10);
 	emit("annsh: ready, last command %llu", done);
+	uint64_t last_active = 0;
 	for (;;) {
 		char *text;
 		unsigned long long seq;
 		uint64_t began;
 		int status;
 
-		usleep(ANNSH_POLL_US);
+		int burst = last_active != 0 && mach_seconds(mach_absolute_time() - last_active) < ANNSH_BURST_SECONDS;
+		usleep(burst ? ANNSH_BURST_POLL_US : ANNSH_POLL_US);
 		reap_bg();
 		size = sizeof(value) - 1;
 		if (sysctlbyname("kern.annibale.cmd", value, &size, NULL, 0) != 0)
@@ -1001,6 +1005,7 @@ main(void)
 		status = run(text);
 		if (dropped > 0)
 			emit("annsh %llu dropped %lu lines after the first %d", seq, dropped, ANNSH_MAX_LINES);
-		emit("annsh %llu exit %d %.0f ms", seq, status, mach_seconds(mach_absolute_time() - began) * 1e3);
+		last_active = mach_absolute_time();
+		emit("annsh %llu exit %d %.0f ms", seq, status, mach_seconds(last_active - began) * 1e3);
 	}
 }
