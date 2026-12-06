@@ -114,9 +114,40 @@ fill_pd_frame(uint8_t *pd_raw, double shift_r_minus_l, double gain_l_div, double
     }
 }
 
+static void
+check_all_shifts(uint32_t width)
+{
+    enum { SHIFTS = 2 * PDAF_SEARCH_RANGE + 1 };
+    float *left = malloc(width * sizeof(*left));
+    float *right = malloc((width + SHIFTS - 1) * sizeof(*right));
+    double actual[SHIFTS], expected[SHIFTS];
+    assert(left != NULL && right != NULL);
+    for (unsigned k = 0; k < SHIFTS; k++)
+        actual[k] = expected[k] = 0.25 * k;
+    for (unsigned row = 0; row < 3; row++) {
+        for (uint32_t i = 0; i < width; i++)
+            left[i] = ((i * 17 + row * 31) % 1024) * 1.107f;
+        for (uint32_t i = 0; i < width + SHIFTS - 1; i++)
+            right[i] = ((i * 29 + row * 47) % 1024) * 0.893f;
+        for (unsigned k = 0; k < SHIFTS; k++) {
+            double sum = 0;
+            for (uint32_t i = 0; i < width; i++)
+                sum += fabsf(left[i] - right[i + k]);
+            expected[k] += sum;
+        }
+        pdaf_accumulate_shifts(left, right, width, actual);
+    }
+    assert(memcmp(expected, actual, sizeof(actual)) == 0);
+    free(right);
+    free(left);
+}
+
 int
 main(void)
 {
+    check_all_shifts(17);
+    check_all_shifts(512);
+    check_all_shifts(1280 - 2 * PDAF_SEARCH_RANGE);
     uint8_t ee[0x1840];
     struct pdaf_cal cal;
 

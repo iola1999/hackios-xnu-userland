@@ -114,6 +114,9 @@ bool isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct
  * tuning's reference lights when there is one, a little of the way at a time.
  */
 void isp_awb(struct isp *isp, const struct isp_stats *s);
+/* Widen the rendered bytes in place for x420, xf20 and x422. For x422 chroma each input row supplies two output rows. */
+void isp_expand_10bit_plane(uint8_t *plane, size_t stride, uint32_t width, uint32_t height, bool double_rows);
+
 /*
  * A picture of the frame, width x height, of the sensor's middle part with the picture's proportions
  * (rows from first_row to end_row only, for doing it in pieces). NV12: y and uv planes, full range (420f) or video

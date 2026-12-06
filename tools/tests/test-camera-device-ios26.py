@@ -500,6 +500,8 @@ static void metadata_boundaries(void) {
     isp_destroy(&isp);
 }
 
+#include "camera-output-planes.inc"
+
 static void pixel_buffer_consumer(CMBaseObjectRef front) {
     CVPixelBufferPoolRef pool = NULL;
     CFMutableDictionaryRef attributes = (CFMutableDictionaryRef)new_dict();
@@ -545,48 +547,10 @@ static void pixel_buffer_consumer(CMBaseObjectRef front) {
     hold_after_capture = 0;
     assert(stream_stop(front) == 0);
 
-    /* Verify PF_X422 10-bit 4:2:2 biplanar delivery (put() already transferred ownership of pool) */
-    pool = NULL;
-    attributes = (CFMutableDictionaryRef)new_dict();
-    put(attributes, "Width", number_i(640));
-    put(attributes, "Height", number_i(480));
-    put(attributes, "PixelFormatType", number_i(PF_X422));
-    put(attributes, "IOSurfaceProperties", new_dict());
-    assert(CVPixelBufferPoolCreate(NULL, NULL, attributes, &pool) == kCVReturnSuccess);
-    CFRelease(attributes);
-    configs = (CFMutableDictionaryRef)new_dict();
-    primary = (CFMutableDictionaryRef)new_dict();
-    put(primary, "BufferPool", pool);
-    put(configs, "PrimaryScaler", primary);
-    assert(stream_set_property(front, CFSTR("VideoOutputConfigurations"), configs) == 0);
-    CFRelease(configs);
-    __block unsigned x422_callbacks = 0;
-    pixel_buffer_handler x422_handler = Block_copy(^(CVPixelBufferRef image, CMTime pts) {
-        (void)pts;
-        assert(CVPixelBufferGetPixelFormatType(image) == PF_X422);
-        assert(CVPixelBufferGetWidthOfPlane(image, 1) == 320 && CVPixelBufferGetHeightOfPlane(image, 1) == 480);
-        assert(CVPixelBufferLockBaseAddress(image, 0) == kCVReturnSuccess);
-        const uint16_t *y16 = CVPixelBufferGetBaseAddressOfPlane(image, 0);
-        const uint16_t *uv16 = CVPixelBufferGetBaseAddressOfPlane(image, 1);
-        size_t uv_stride16 = CVPixelBufferGetBytesPerRowOfPlane(image, 1) / sizeof(uint16_t);
-        assert((y16[0] & 0xff) == 0 && y16[0] > 0);
-        assert(uv16[0] == uv16[uv_stride16] && (uv16[0] & 0xff) == 0);
-        CVPixelBufferUnlockBaseAddress(image, 0);
-        x422_callbacks++;
-    });
-    handlers = (CFMutableDictionaryRef)new_dict();
-    entry = (CFMutableDictionaryRef)new_dict();
-    put(entry, "PixelBufferHandler", x422_handler);
-    put(handlers, "PrimaryScaler", entry);
-    assert(stream_set_property(front, CFSTR("VideoOutputHandlers"), handlers) == 0);
-    CFRelease(handlers);
-    complete_capture();
-    hold_after_capture = 1;
-    stream_of(front)->state = CAM_STREAM_ACTIVE;
-    assert(worker(front) == NULL);
-    assert(x422_callbacks == 1);
-    hold_after_capture = 0;
-    assert(stream_stop(front) == 0);
+    check_output_planes(front, 640, 480, PF_X422);
+    const uint32_t formats[] = { PF_X420, PF_XF20, PF_X422 };
+    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++)
+        check_output_planes(front, 33, 17, formats[i]);
 
     /* Verify forced flash still capture lights /dev/annibale-torch (1000), warms up 2 frames, tags {Exif} Flash=1, and extinguishes (0) */
     pool = NULL;
@@ -1177,6 +1141,7 @@ class CameraDeviceIOS26Test(unittest.TestCase):
                     "-Wextra",
                     "-fblocks",
                     f"-I{SERVICES_DIR}",
+                    f"-I{Path(__file__).resolve().parent}",
                     str(c_path),
                     str(SERVICES_DIR / "camera_isp.c"),
                     *framework_args,

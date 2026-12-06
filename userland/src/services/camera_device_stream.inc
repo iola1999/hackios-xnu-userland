@@ -381,33 +381,10 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		uint8_t *uv_base = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
 		size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 
-		for (uint32_t y = 0; y < height; y++) {
-			uint8_t *r8 = y_base + (size_t)y * y_stride;
-			uint16_t *r16 = (uint16_t *)r8;
-
-			for (int32_t x = (int32_t)width - 1; x >= 0; x--) {
-				r16[x] = (uint16_t)r8[x] << 8;
-			}
-		}
-		if (pf == PF_X422) {
-			for (int32_t y = (int32_t)height - 1; y >= 0; y--) {
-				const uint8_t *r8 = uv_base + (size_t)(y / 2) * uv_stride;
-				uint16_t *r16 = (uint16_t *)(uv_base + (size_t)y * uv_stride);
-
-				for (int32_t x = (int32_t)width - 1; x >= 0; x--) {
-					r16[x] = (uint16_t)r8[x] << 8;
-				}
-			}
-		} else {
-			for (uint32_t y = 0; y < height / 2; y++) {
-				uint8_t *r8 = uv_base + (size_t)y * uv_stride;
-				uint16_t *r16 = (uint16_t *)r8;
-
-				for (int32_t x = (int32_t)width - 1; x >= 0; x--) {
-					r16[x] = (uint16_t)r8[x] << 8;
-				}
-			}
-		}
+		uint32_t uv_samples = 2 * (uint32_t)CVPixelBufferGetWidthOfPlane(pb, 1);
+		uint32_t uv_rows = (uint32_t)CVPixelBufferGetHeightOfPlane(pb, 1);
+		isp_expand_10bit_plane(y_base, y_stride, width, height, false);
+		isp_expand_10bit_plane(uv_base, uv_stride, uv_samples, uv_rows, pf == PF_X422);
 	}
 	expanded = mach_absolute_time();
 	if (job.still) {
@@ -466,11 +443,42 @@ attach_metadata(struct stream *s, struct output *out, CVPixelBufferRef pb, CFDic
 	CFRelease(m);
 }
 
+/* Kept only during an explicitly traced stream. Sensor and handler timestamps
+ * share the Mach clock with the framebuffer ready and latch records. */
+enum worker_step {
+	WORKER_RECEIVED, METER_BEGIN, METER_DONE, TUNE_DONE, EXPOSURE_DONE,
+	AE_TRACE_DONE, FOCUS_BEGIN, FOCUS_DONE, METADATA_DONE, LOCK_ACQUIRED,
+	PREVIEW_PREPARE, WORKER_STEPS
+};
+
+struct worker_stamp {
+	uint64_t wall, cpu;
+};
+
+struct preview_timing {
+	uint64_t sequence, sensor, received, prepare, render_begin, render_end, handler_begin, handler_end;
+	uint32_t frame_lines;
+	struct worker_stamp worker[WORKER_STEPS];
+};
+
+static inline void
+worker_stamp(struct preview_timing *timing, enum worker_step step, uint64_t wall)
+{
+	if (timing != NULL) {
+		timing->worker[step].wall = wall ? wall : mach_absolute_time();
+		timing->worker[step].cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+	}
+}
+
 static void
 deliver(struct stream *s, struct output *out, const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw,
-    CFDictionaryRef metadata)
+    CFDictionaryRef metadata, struct preview_timing *timing)
 {
 	uint32_t pf, width, height;
+	if (timing != NULL) {
+		timing->prepare = mach_absolute_time();
+		worker_stamp(timing, PREVIEW_PREPARE, timing->prepare);
+	}
 	CVPixelBufferRef pb = picture_buffer(out, &pf, &width, &height);
 	struct shot_env env;
 	bool is_still;
@@ -479,7 +487,13 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		return;
 	}
 	is_still = strncmp(out->name, "StillImage", 10) == 0;
+	if (timing != NULL) {
+		timing->render_begin = mach_absolute_time();
+	}
 	render_picture(out, pb, pf, width, height, isp, f, raw, is_still);
+	if (timing != NULL) {
+		timing->render_end = mach_absolute_time();
+	}
 	CVBufferSetAttachments(pb, colour_attachments(), kCVAttachmentMode_ShouldPropagate);
 	env = (struct shot_env){ s->last_lux, s->last_cct, s->still_redeye_wanted, s->flash_lit, s->torch >= 0,
 	    still_exif_orientation(s) };
@@ -487,7 +501,13 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 
 	CMTime pts = CMClockMakeHostTimeFromSystemUnits(f->time);
 
+	if (timing != NULL) {
+		timing->handler_begin = mach_absolute_time();
+	}
 	((pixel_buffer_handler)out->handler)(pb, pts);
+	if (timing != NULL) {
+		timing->handler_end = mach_absolute_time();
+	}
 	/*
 	 * The moving picture's buffers are kept for HELD frames after they are given. The preview's pool
 	 * would otherwise hand a buffer straight back -- the graph lets go of it as soon as it has passed

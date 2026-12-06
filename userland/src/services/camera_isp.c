@@ -76,6 +76,13 @@ cell(const uint8_t *top, size_t stride, uint32_t cx, uint32_t black, int v[4])
 	}
 }
 
+static inline unsigned
+green_site(const uint8_t *group, unsigned lane, int black)
+{
+	int value = ((group[lane] << 2) | ((group[4] >> (2 * lane)) & 3)) - black;
+	return value > 0 ? (unsigned)value : 0;
+}
+
 float
 isp_sharpness(const struct annibale_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level)
 {
@@ -89,6 +96,8 @@ isp_sharpness(const struct annibale_camera_frame *f, const uint8_t *raw, float x
 	int r, b;
 
 	cell_places(f->bayer, &r, &b);
+	/* In each Bayer cell the two green sites occupy opposite columns. */
+	unsigned green_top = r == 0 || b == 0;
 	cx1 = cx1 > cells_w ? cells_w : cx1;
 	cy1 = cy1 > cells_h ? cells_h : cy1;
 	blocks_w = cx1 > cx0 ? (cx1 - cx0) / BLOCK : 0;
@@ -107,12 +116,10 @@ isp_sharpness(const struct annibale_camera_frame *f, const uint8_t *raw, float x
 				const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
 
 				for (uint32_t cx = cx0 + bx * BLOCK; cx < cx0 + bx * BLOCK + BLOCK; cx++) {
-					int v[4];
-
-					cell(top, f->stride, cx, f->black, v);
-					for (int i = 0; i < 4; i++) {
-						g += i != r && i != b ? (uint32_t)v[i] : 0;
-					}
+					const uint8_t *group = top + (size_t)(cx / 2) * 5;
+					unsigned first = (cx & 1) * 2;
+					g += green_site(group, first + green_top, (int)f->black);
+					g += green_site(group + f->stride, first + (1 - green_top), (int)f->black);
 				}
 			}
 			here[bx] = g / (2.0f * BLOCK * BLOCK);
@@ -604,6 +611,9 @@ render_line(const struct isp *isp, const struct annibale_camera_frame *f, const 
 		uint32_t i0 = lines->first_cell * 3, n = (lines->last_cell - lines->first_cell + 1) * 3;
 		uint8_t *dst = rgb + (isp->turned ? 3 * (width - 1) : 0);
 		const int dstep = isp->turned ? -3 : 3;
+		const float32x4_t red = { p.m[0][0], p.m[1][0], p.m[2][0], 0 };
+		const float32x4_t green = { p.m[0][1], p.m[1][1], p.m[2][1], 0 };
+		const float32x4_t blue = { p.m[0][2], p.m[1][2], p.m[2][2], 0 };
 
 		for (uint32_t i = 0; i < n; i++) {
 			vert[i] = a[i0 + i] + (c1[i0 + i] - a[i0 + i]) * ty;
@@ -612,16 +622,14 @@ render_line(const struct isp *isp, const struct annibale_camera_frame *f, const 
 			const struct x_sample *sample = &lines->horizontal[x];
 			const float *v = vert + sample->left - i0;
 			uint32_t d = sample->right - sample->left, xe = x + 1;
-			float e[3], g[3];
 
 			while (xe < width && lines->horizontal[xe].left == sample->left) {
 				xe++;
 			}
-			for (int c = 0; c < 3; c++) {
-				e[c] = p.m[c][0] * v[0] + p.m[c][1] * v[1] + p.m[c][2] * v[2];
-				g[c] = p.m[c][0] * (v[d] - v[0]) + p.m[c][1] * (v[d + 1] - v[1]) + p.m[c][2] * (v[d + 2] - v[2]);
-			}
-			float32x4_t ve = { e[0], e[1], e[2], 0 }, vg = { g[0], g[1], g[2], 0 };
+			float32x4_t ve = vfmaq_n_f32(vmulq_n_f32(green, v[1]), red, v[0]);
+			ve = vfmaq_n_f32(ve, blue, v[2]);
+			float32x4_t vg = vfmaq_n_f32(vmulq_n_f32(green, v[d + 1] - v[1]), red, v[d] - v[0]);
+			vg = vfmaq_n_f32(vg, blue, v[d + 2] - v[2]);
 
 			for (; x < xe; x++, dst += dstep) {
 				float32x4_t colour = vfmaq_n_f32(ve, vg, lines->horizontal[x].weight);
@@ -793,6 +801,27 @@ nv12_pair(const uint8_t *rgb0, const uint8_t *rgb1, uint32_t width, uint8_t *y0,
 
 		uv[x] = (uint8_t)(cb < 0 ? 0 : cb > 255 ? 255 : cb);
 		uv[x + 1] = (uint8_t)(cr < 0 ? 0 : cr > 255 ? 255 : cr);
+	}
+}
+
+void
+isp_expand_10bit_plane(uint8_t *plane, size_t stride, uint32_t width, uint32_t height, bool double_rows)
+{
+	/* Read a source row before widening over it. Duplicating chroma also requires descending rows. */
+	for (uint32_t i = 0; i < height; i++) {
+		uint32_t row = double_rows ? height - 1 - i : i;
+		const uint8_t *src = plane + (size_t)(double_rows ? row / 2 : row) * stride;
+		uint16_t *dst = (uint16_t *)(plane + (size_t)row * stride);
+		uint32_t x = width;
+		while (x >= 16) {
+			x -= 16;
+			uint8x16x2_t wide = { { vdupq_n_u8(0), vld1q_u8(src + x) } };
+			vst2q_u8((uint8_t *)(dst + x), wide);
+		}
+		while (x > 0) {
+			x--;
+			dst[x] = (uint16_t)src[x] << 8;
+		}
 	}
 }
 
