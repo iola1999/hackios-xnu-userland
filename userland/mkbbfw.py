@@ -42,6 +42,13 @@ BBUEUR25UpdateSource (0x20e067068) whether each image of IMAGES was loaded; the 
 fopen(), which follows the links (0x20e069adc, 0x20e07f0a8). One missing image fails the boot with "Miss images for
 bootupInternal", reported as "Assertion failure ( fPhases.size() )" because the feedback phase was never begun. The EFS
 images and mdmddr.mbn are made by BBUpdater itself when absent.
+
+Why System/Library/Caches/apticket.der beside it: BBUpdater's FDR setup (libBBUpdaterDynamic 0x20e13348c) takes the
+APTicket from the updater options, or else opens lookupPathForPersonalizedData(2), this file under the same personalized
+root; a missing file ends the boot with kBBUReturnAPTicketFileInitFailed (110) before the first Sahara Hello. The file
+is read whole into a CFData at that point (0x20e133650). An iPhone's ticket is Apple-signed for its ECID; this one is an
+unsigned IM4M naming the loader's simulated identity (xnuloader identity v57: ApChipID 0x8150, ApBoardID 0x08,
+unique-chip-id), for the original baseband path the user authorized on 2026-12-07.
 """
 import os
 import plistlib
@@ -59,10 +66,52 @@ PLISTS = ("Info.plist", "Options.plist")
 PREFS = "com.apple.AppleBasebandManager.plist"
 PREFS_TARGET = "/private/var/wireless/Library/Preferences/ByHost/com.apple.AppleBasebandManager..plist"
 DEBUG_ARGUMENTS = "-l 0xffffffff -v 6 -B oslog"
+# xnuloader: identity v57 (loader_01_base_log_dt.inc) and /chosen unique-chip-id (loader_05_layout_run_kernel.inc)
+AP_CHIP_ID, AP_BOARD_ID, AP_ECID = 0x8150, 0x08, 0x0000414E4E30001
+APTICKET = "System/Library/Caches/apticket.der"
 IMAGES = ("sequencer_ram.elf", "signed_firmware_soc_view.elf", "xbl_sc.elf", "xbl_support.elf", "xbl_cfg.elf",
           "apdp.mbn", "devcfg.mbn", "sec.elf", "hyp.mbn", "aop.mbn", "aop_devcfg.mbn", "apps.mbn", "qdsp6sw.mbn",
           "qdsp6sw_dtbs.elf", "tz.mbn", "acdb.mbn", "multi_image.mbn", "multi_image_qti.mbn", "bbcfg.mbn", "uefi.elf",
           "shrm.elf", "cpucp.elf", "qupv3fw.elf")
+
+
+def der(tag, body):
+    """One DER element: TAG bytes, definite length, BODY."""
+    size = len(body)
+    length = bytes([size]) if size < 0x80 else bytes([0x80 | ((size.bit_length() + 7) // 8)]) + size.to_bytes(
+        (size.bit_length() + 7) // 8, "big")
+    return tag + length + body
+
+
+def private_tag(name):
+    """A constructed private-class tag numbered by a four-character IMG4 name (high-tag-number form)."""
+    number, digits = int.from_bytes(name.encode(), "big"), []
+    while True:
+        digits.insert(0, number & 0x7F)
+        number >>= 7
+        if not number:
+            break
+    return bytes([0xFF] + [d | 0x80 for d in digits[:-1]] + digits[-1:])
+
+
+def integer(value):
+    return der(b"\x02", value.to_bytes(value.bit_length() // 8 + 1, "big"))
+
+
+def ia5(text):
+    return der(b"\x16", text.encode())
+
+
+def named(name, value):
+    return der(private_tag(name), der(b"\x30", ia5(name) + value))
+
+
+def apticket():
+    """An unsigned IM4M: MANB holding MANP with the loader's chip, board and ECID."""
+    props = b"".join(named(n, integer(v)) for n, v in
+                     (("BORD", AP_BOARD_ID), ("CEPO", 0), ("CHIP", AP_CHIP_ID), ("ECID", AP_ECID), ("SDOM", 1)))
+    manifest = named("MANB", der(b"\x31", named("MANP", der(b"\x31", props))))
+    return der(b"\x30", ia5("IM4M") + integer(0) + der(b"\x31", manifest) + der(b"\x04", b"") + der(b"\x30", b""))
 
 
 def folder(boot_tree):
@@ -100,6 +149,9 @@ def main(argv):
         images = [name for name in bbfw.namelist() if name not in PLISTS and not name.endswith("/")]
         dest = folder(boot_tree)
         dest.mkdir(parents=True, exist_ok=True)
+        ticket = dest.parents[len(Path(FOLDER).parts) - 1] / APTICKET
+        ticket.parent.mkdir(parents=True, exist_ok=True)
+        ticket.write_bytes(apticket())
         for name in [*PLISTS, *images]:
             entry = dest / name
             if entry.is_symlink() or entry.exists():

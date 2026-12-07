@@ -437,7 +437,15 @@ app_enable_webkit_vp9(void)
 	});
 }
 
-#include "inject_cellular.inc"
+static void
+app_dyld_image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
+{
+	(void)mh;
+	(void)vmaddr_slide;
+	if (!app_vp9_hook_installed) {
+		app_enable_webkit_vp9();
+	}
+}
 
 __attribute__((constructor))
 static void
@@ -495,8 +503,6 @@ annibale_app_init(void)
 	watch("NSFileManager", "copyItemAtURL:toURL:error:", (IMP)watched_copy_url, &copy_url);
 	watch("NSFileManager", "moveItemAtPath:toPath:error:", (IMP)watched_move_path, &move_path);
 	watch("NSFileManager", "copyItemAtPath:toPath:error:", (IMP)watched_copy_path, &copy_path);
-
-	watch_cellular_classes();
 
 	app_enable_webkit_vp9();
 	_dyld_register_func_for_add_image(app_dyld_image_added);
