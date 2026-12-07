@@ -557,7 +557,8 @@ def build_target(target: dict, obj_dir: Path, drv_dir: Path, cache: dict, force:
                     dp = dp.resolve()
                     return dp.is_file() and sha256_file(dp) == exp_hash
 
-                if cached_deps and all(_check_dep(p_str, h) for p_str, h in cached_deps.items()):
+                if (cached_deps and entry.get("output_sha256") == sha256_file(out_path)
+                        and all(_check_dep(p_str, h) for p_str, h in cached_deps.items())):
                     return (name, False, entry)  # Up to date
 
     # Compile
@@ -607,7 +608,9 @@ def main():
     parser.add_argument("--obj-dir", type=Path, default=USERLAND_DIR / "obj", help="Path to obj output directory.")
     parser.add_argument("--drv-dir", type=Path, default=DEFAULT_DRV, help="Path to userland-driver directory.")
     parser.add_argument("--force", action="store_true", help="Force recompilation of all targets.")
-    parser.add_argument("--minimal", action="store_true", help="Only build core system shims and input service (3 targets for V=26).")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--minimal", action="store_true", help="Only build core system shims and input service (3 targets for V=26).")
+    selection.add_argument("--target", choices=[t["name"] for t in TARGETS], help="Build just one target.")
     parser.add_argument("-j", "--jobs", type=int, default=min(32, os.cpu_count() or 4), help="Number of worker threads.")
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose output.")
     args = parser.parse_args()
@@ -641,7 +644,9 @@ def main():
         drv_dir = args.drv_dir
 
     target_list = TARGETS
-    if args.minimal:
+    if args.target:
+        target_list = [t for t in TARGETS if t["name"] == args.target]
+    elif args.minimal:
         core_names = {"input26-service", "libannibale-sb26.dylib", "libannibale-sbmetal-experiment.dylib"}
         target_list = [t for t in TARGETS if t["name"] in core_names]
 

@@ -14,13 +14,14 @@
  *
  * iOS has no shell, so the words of TEXT are split on blanks with no quoting, and these are built in:
  *   ps                         pid, ppid, uid, user and system CPU seconds, threads, name
+ *   ps io                      per process: pid, start tick, disk read/write and logical write bytes, name
  *   process PID                read-only path, start time, audit token and task suspension count
  *   threads PID                per thread: id, run state, current/base priority, user and system
  *                              CPU seconds, name
  *   dump PID                   kern.annibale.thread_dump: one kernel log line per thread of PID
  *   kill SIGNAL PID            kill(2)
  *   notify NAME                notify_post(3)
- *   sysctl NAME                the value as a string, or as integers when it is not printable;
+ *   sysctl NAME                the value as a string, number or byte count using the OID format;
  *                              a node name ("sysctl kern") prints every leaf under it
  *   sysctl NAME=NUMBER         set an integer sysctl
  *   setenv WORD...             kern.annibale.env becomes the words, each PROCESS:NAME=VALUE or
@@ -38,7 +39,7 @@
  *                              ("oem recording") and run-auto.py fetches it as run/outbox.bin
  *   cat PATH [OFFSET]          the file from OFFSET on, 48 bytes a line in base64 ("cat AT DATA"),
  *                              as many lines as fit, then "cat end SIZE next AT" (fetch.py on the host)
- *   ls PATH                    the directory's entries: type, size, name
+ *   ls PATH [NAME_PREFIX]      the directory's entries: type, size, name
  *   rm PATH                    unlink(2)
  *   mv FROM TO                 rename(2): pieces pulled into a short temporary path become the
  *                              file's own name, however long (the pull command itself must fit
@@ -68,6 +69,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
@@ -79,6 +81,7 @@ extern int proc_listpids(uint32_t type, uint32_t typeinfo, void *buffer, int buf
 extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize);
 extern int proc_name(int pid, void *buffer, uint32_t buffersize);
 extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
+extern int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
 
 #define PROC_ALL_PIDS           1
 #define PROC_PIDTASKINFO        4
@@ -153,12 +156,13 @@ mach_seconds(uint64_t ticks)
 }
 
 static int
-do_ps(void)
+do_ps(int io)
 {
 	static int pids[ANNSH_MAX_PIDS];
 	int count = proc_listpids(PROC_ALL_PIDS, 0, pids, (int)sizeof(pids)) / (int)sizeof(pids[0]);
 
-	out("%6s %6s %5s %9s %9s %4s %s", "pid", "ppid", "uid", "user_s", "sys_s", "thr", "name");
+	if (!io)
+		out("%6s %6s %5s %9s %9s %4s %s", "pid", "ppid", "uid", "user_s", "sys_s", "thr", "name");
 	for (int i = 0; i < count; i++) {
 		struct kinfo_proc kp;
 		size_t size = sizeof(kp);
@@ -168,6 +172,18 @@ do_ps(void)
 
 		if (pids[i] <= 0 || sysctl(mib, 4, &kp, &size, NULL, 0) != 0 || size == 0)
 			continue;
+		if (io) {
+			struct rusage_info_v4 usage;
+
+			if (proc_pid_rusage(pids[i], RUSAGE_INFO_V4, (rusage_info_t *)&usage) == 0 &&
+			    proc_name(pids[i], name, sizeof(name)) > 0)
+				out("io %d %llu %llu %llu %llu %s", pids[i],
+				    (unsigned long long)usage.ri_proc_start_abstime,
+				    (unsigned long long)usage.ri_diskio_bytesread,
+				    (unsigned long long)usage.ri_diskio_byteswritten,
+				    (unsigned long long)usage.ri_logical_writes, name);
+			continue;
+		}
 		memset(&ti, 0, sizeof(ti));
 		proc_pidinfo(pids[i], PROC_PIDTASKINFO, 0, &ti, (int)sizeof(ti));
 		proc_name(pids[i], name, sizeof(name));
@@ -305,30 +321,55 @@ do_threads(int pid)
 
 static unsigned char sysctl_value[128 * 1024];      /* kern.annibale.prof prints up to 96 KB */
 
-/* SIZE bytes of a sysctl value as "NAME = STRING" when it is printable, one integer or a byte
- * count when it is not. */
 static void
-out_sysctl_value(const char *name, unsigned char *value, size_t size)
+out_sysctl_value(const char *name, unsigned char *value, size_t size, const int *oid, size_t count)
 {
-	size_t printable = 0;
+	int mib[CTL_MAXNAME + 2] = {0, 4};	/* sysctl.oidfmt */
+	struct {
+		unsigned kind;
+		char format[PATH_MAX];
+	} meta = {0};
+	size_t len = sizeof(meta);
 
-	while (printable < size && (value[printable] >= 0x20 || value[printable] == '\n' || value[printable] == '\t'))
-		printable++;
-	if (size > 0 && (printable == size || (printable == size - 1 && value[printable] == 0))) {
+	if (count > 0 && count <= CTL_MAXNAME) {
+		memcpy(mib + 2, oid, count * sizeof(*oid));
+		if (sysctl(mib, (unsigned)count + 2, &meta, &len, NULL, 0) != 0 || len <= sizeof(meta.kind))
+			meta.kind = 0;
+	}
+	switch (meta.kind & CTLTYPE) {
+	case CTLTYPE_STRING: {
 		char *line, *rest = NULL;
 
-		value[printable] = 0;
+		value[size] = 0;
 		line = strtok_r((char *)value, "\n", &rest);
 		out("%s = %s", name, line ? line : "");
 		while ((line = strtok_r(NULL, "\n", &rest)) != NULL)
 			out("%s", line);
-	} else if (size == sizeof(int32_t)) {
-		out("%s = %d", name, *(int32_t *)value);
-	} else if (size == sizeof(int64_t)) {
-		out("%s = %lld", name, *(long long *)value);
-	} else {
-		out("%s: %zu bytes", name, size);
+		return;
 	}
+	case CTLTYPE_INT:
+	case CTLTYPE_QUAD:
+		if (size == sizeof(uint32_t)) {
+			uint32_t number;
+			memcpy(&number, value, sizeof(number));
+			if (meta.format[1] == 'U')
+				out("%s = %u", name, number);
+			else
+				out("%s = %d", name, (int32_t)number);
+			return;
+		}
+		if (size == sizeof(uint64_t)) {
+			uint64_t number;
+			memcpy(&number, value, sizeof(number));
+			if (meta.format[1] == 'U')
+				out("%s = %llu", name, (unsigned long long)number);
+			else
+				out("%s = %lld", name, (long long)(int64_t)number);
+			return;
+		}
+		break;
+	}
+	out("%s: %zu bytes", name, size);
 }
 
 /*
@@ -374,7 +415,7 @@ do_sysctl_walk(char *name)
 		} else {
 			vsize = sizeof(sysctl_value) - 1;
 			if (sysctl(oid, nlen, sysctl_value, &vsize, NULL, 0) == 0)
-				out_sysctl_value(oname, sysctl_value, vsize);
+				out_sysctl_value(oname, sysctl_value, vsize, oid, nlen);
 			else
 				out("%s: %s", oname, strerror(errno));
 			found++;
@@ -389,6 +430,8 @@ static int
 do_sysctl(char *name)
 {
 	size_t size = sizeof(sysctl_value) - 1;
+	int oid[CTL_MAXNAME];
+	size_t count = CTL_MAXNAME;
 	char *equals = strchr(name, '=');
 	int error;
 
@@ -404,8 +447,9 @@ do_sysctl(char *name)
 		return 0;
 	}
 	errno = 0;
-	if (sysctlbyname(name, sysctl_value, &size, NULL, 0) == 0) {
-		out_sysctl_value(name, sysctl_value, size);
+	if (sysctlnametomib(name, oid, &count) == 0 &&
+	    sysctl(oid, (unsigned)count, sysctl_value, &size, NULL, 0) == 0) {
+		out_sysctl_value(name, sysctl_value, size, oid, count);
 		return 0;
 	}
 	error = errno;
@@ -723,10 +767,11 @@ do_cat(const char *path, long long from)
 }
 
 static int
-do_ls(const char *path)
+do_ls(const char *path, const char *prefix)
 {
 	DIR *dir = opendir(path);
 	struct dirent *e;
+	size_t prefix_len = prefix ? strlen(prefix) : 0;
 
 	if (dir == NULL) {
 		out("ls %s: %s", path, strerror(errno));
@@ -736,6 +781,8 @@ do_ls(const char *path)
 		char full[1024];
 		struct stat st;
 
+		if (prefix_len && strncmp(e->d_name, prefix, prefix_len) != 0)
+			continue;
 		snprintf(full, sizeof(full), "%s/%s", path, e->d_name);
 		if (lstat(full, &st) != 0)
 			out("? %s", e->d_name);
@@ -884,8 +931,8 @@ run(char *text)
 		return 0;
 	if (strcmp(argv[0], "inbox") == 0 && argc == 1)
 		return do_inbox();
-	if (strcmp(argv[0], "ps") == 0)
-		return do_ps();
+	if (strcmp(argv[0], "ps") == 0 && (argc == 1 || (argc == 2 && strcmp(argv[1], "io") == 0)))
+		return do_ps(argc == 2);
 	if (strcmp(argv[0], "process") == 0 && argc == 2)
 		return do_process(argv[1]);
 	if (strcmp(argv[0], "maps") == 0 && argc == 2)
@@ -915,8 +962,8 @@ run(char *text)
 		return do_outbox(argv[1]);
 	if (strcmp(argv[0], "cat") == 0 && (argc == 2 || argc == 3))
 		return do_cat(argv[1], argc == 3 ? atoll(argv[2]) : 0);
-	if (strcmp(argv[0], "ls") == 0 && argc == 2)
-		return do_ls(argv[1]);
+	if (strcmp(argv[0], "ls") == 0 && (argc == 2 || argc == 3))
+		return do_ls(argv[1], argv[2]);
 	if (strcmp(argv[0], "rm") == 0 && argc == 2) {
 		if (unlink(argv[1]) != 0) {
 			out("rm %s: %s", argv[1], strerror(errno));

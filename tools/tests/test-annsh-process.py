@@ -14,6 +14,8 @@ NATIVE = r'''
 #undef main
 int main(int argc, char **argv) {
     char word[32];
+    if (argc >= 2 && strcmp(argv[1], "run") == 0)
+        return argc == 3 ? run(argv[2]) : 2;
     if (argc == 2 && strcmp(argv[1], "self") == 0) {
         snprintf(word, sizeof(word), "%d", getpid());
         return do_process(word);
@@ -159,6 +161,29 @@ class ProcessQueryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("unavailable", result.stderr)
         self.assertNotIn("task user_stop_count", result.stderr)
+
+    def test_native_sysctl_types(self):
+        for command, pattern in (
+            ("sysctl hw.ncpu", r"hw\.ncpu = [1-9]\d*\n"),
+            ("sysctl hw.memsize", r"hw\.memsize = [1-9]\d{9,}\n"),
+            ("sysctl kern.ostype", r"kern\.ostype = Darwin\n"),
+        ):
+            with self.subTest(command=command):
+                result = subprocess.run([self.directory / "native", "run", command],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertRegex(result.stderr, pattern)
+
+    def test_native_ls_prefix_filters_before_output_limit(self):
+        with tempfile.TemporaryDirectory(dir=self.directory) as directory:
+            path = Path(directory)
+            for i in range(601):
+                (path / f"other-{i}").touch()
+            (path / "match.ips").touch()
+            result = subprocess.run([self.directory / "native", "run", f"ls {path} match"],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertRegex(result.stderr, r"\Aannsh 0\| f +0 match\.ips\n\Z")
 
     def test_invalid_pid_does_not_query_process(self):
         for word in ("", "0", "-1", "2147483648", "999999999999999999999", "12suffix"):
