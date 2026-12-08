@@ -54,8 +54,14 @@ static int fake_ioctl(int fd, unsigned long request, ...) {
     }
     return 0;
 }
+static const int16_t mic_pcm[3] = { 1000, -2000, 3000 };
+static bool mic_has_samples;
 static ssize_t fake_read(int fd, void *buffer, size_t count) {
-    (void)fd; (void)buffer; (void)count; errno = EAGAIN; return -1;
+    (void)fd;
+    if (!mic_has_samples) { errno = EAGAIN; return -1; }
+    size_t n = count < sizeof(mic_pcm) ? count : sizeof(mic_pcm);
+    memcpy(buffer, mic_pcm, n);
+    return (ssize_t)n;
 }
 static ssize_t fake_write(int fd, const void *buffer, size_t count) {
     if (fd == STDERR_FILENO) return (ssize_t)count;
@@ -316,6 +322,50 @@ int main(int argc, char **argv) {
         assert((*plugin)->DoIOOperation(plugin, OBJECT_ACTUATOR, OBJECT_ACTUATOR_OUTPUT, 1,
             kAudioServerPlugInIOOperationWriteMix, 6, NULL, (void *)pcm, NULL) == 0);
         assert(device_writes == 3);
+    } else if (!strcmp(argv[1], "codec_four_mics")) {
+        /* VirtualAudio refuses play-and-record unless 'MCCs' covers the four data sources it opens */
+        AudioObjectPropertyAddress fmt = { kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeInput, 0 };
+        AudioStreamBasicDescription asbd;
+        UInt32 size = sizeof(asbd);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_CODEC_INPUT, 1, &fmt, 0, NULL, sizeof(asbd), &size, &asbd) == 0);
+        assert(asbd.mChannelsPerFrame == 4 && asbd.mBytesPerFrame == 8);
+        AudioObjectPropertyAddress mccs = { PROP_CODEC_MAX_CHANNELS, kAudioObjectPropertyScopeGlobal, 0 };
+        CFDictionaryRef info = NULL;
+        size = sizeof(info);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_CODEC, 1, &mccs, 0, NULL, sizeof(info), &size, &info) == 0);
+        assert(size == sizeof(info) && info != NULL && CFGetTypeID(info) == CFDictionaryGetTypeID());
+        int max = 0;
+        CFNumberRef n = CFDictionaryGetValue(info, CFSTR("MaxInputChannelCount"));
+        assert(n != NULL && CFNumberGetValue(n, kCFNumberIntType, &max) && max == 4);
+        CFRelease(info);
+        AudioObjectPropertyAddress cust = { kAudioObjectPropertyCustomPropertyInfoList, kAudioObjectPropertyScopeGlobal, 0 };
+        AudioServerPlugInCustomPropertyInfo custom[2];
+        size = sizeof(custom);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_CODEC, 1, &cust, 0, NULL, sizeof(custom), &size, custom) == 0);
+        assert(size == sizeof(custom[0]) && custom[0].mSelector == 'MCCs' && custom[0].mPropertyDataType == 'plst');
+        AudioObjectPropertyAddress ssrc = { kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeInput, 0 };
+        const UInt32 four[4] = { 'imic', 'smic', 'fmic', 'lmic' };
+        UInt32 back[8] = { 0 };
+        prop_note_count = 0;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC, 1, &ssrc, 0, NULL, sizeof(four), four) == 0);
+        size = sizeof(back);
+        assert((*plugin)->GetPropertyData(plugin, OBJECT_CODEC, 1, &ssrc, 0, NULL, sizeof(back), &size, back) == 0);
+        assert(size == sizeof(four) && !memcmp(back, four, sizeof(four)));
+        assert(prop_note_count == 2 && prop_notes[0].obj == OBJECT_CODEC && prop_notes[0].sel == 'ssrc');
+        const UInt32 unknown_source = 'xmic', five[5] = { 'imic', 'smic', 'fmic', 'lmic', 'emic' };
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC, 1, &ssrc, 0, NULL, 4, &unknown_source) != 0);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC, 1, &ssrc, 0, NULL, sizeof(five), five) != 0);
+        /* the kernel's one channel goes to all four, and what it does not give is silence */
+        int16_t frames[4 * 4];
+        memset(frames, 0x55, sizeof(frames));
+        start(OBJECT_CODEC);
+        mic_has_samples = true;
+        assert((*plugin)->DoIOOperation(plugin, OBJECT_CODEC, OBJECT_CODEC_INPUT, 1,
+            kAudioServerPlugInIOOperationReadInput, 4, NULL, frames, NULL) == 0);
+        for (int f = 0; f < 4; f++)
+            for (int c = 0; c < 4; c++)
+                assert(frames[f * 4 + c] == (f < 3 ? mic_pcm[f] : 0));
+        stop(OBJECT_CODEC);
     } else return 2;
     stop(OBJECT_SPEAKER);
     puts("audio plugin case passed");
@@ -340,7 +390,7 @@ class AudioPluginTest(unittest.TestCase):
     def test_production_interface(self):
         cases = ('pcm_format', 'write_full', 'write_error', 'short_write', 'unaligned_short_write',
                  'missing_device', 'clock_restart', 'shared_clock', 'speaker_statistics',
-                 'volume_scope_and_notify', 'actuator_physical_device', 'actuator_one_channel')
+                 'volume_scope_and_notify', 'actuator_physical_device', 'actuator_one_channel', 'codec_four_mics')
         for case in cases:
             with self.subTest(case=case):
                 result = subprocess.run([str(self.binary), case], capture_output=True, text=True, timeout=5)

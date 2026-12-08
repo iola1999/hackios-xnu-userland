@@ -1,7 +1,7 @@
 /*
  * record_test: record from the microphone the way an application does, and say what came.
  *
- * usage: record_test SECONDS [vibrate AT]
+ * usage: record_test SECONDS [vibrate AT | speaker]
  *
  * An audio session for recording (AVAudioSession: play and record, haptics allowed while recording),
  * then AVAudioRecorder into a WAV file of 16-bit samples at 48 kHz, one channel, in /tmp (in memory
@@ -9,7 +9,9 @@
  * recording the phone's motor runs for one second (CoreHaptics, a continuous event at full strength):
  * something the microphone hears that nobody needs to say, at a frequency one can look for, the
  * motor's resonance (175.5 Hz on the POCO X5 Pro). Then the file is read back: how loud each tenth
- * of a second is, and how strong 175.5 Hz is before the vibration and while it lasts.
+ * of a second is, and how strong 175.5 Hz is before the vibration and while it lasts. With "speaker"
+ * the session also takes the option to play through the speaker (DefaultToSpeaker), as games with
+ * voice chat set it: VirtualAudio then routes play-and-record through its speakerphone configuration.
  *
  * On this machine the samples come from the kernel's /dev/annibale-mic (boot-arg mic=4), through
  * AnnibaleAudio.driver's device "Codec" (audio_plugin.c), of which the virtual audio device makes
@@ -87,7 +89,7 @@ ports(const char *what, id list)
 
 /* The audio session, set up for recording; false if it will not be. */
 static bool
-session_up(void)
+session_up(bool to_speaker)
 {
 	id session = send((id)objc_getClass("AVAudioSession"), "sharedInstance"), error = NULL;
 	id category = constant(AVFAUDIO, "AVAudioSessionCategoryPlayAndRecord");
@@ -104,8 +106,11 @@ session_up(void)
 		printf("record_test: the permission to record: %c%c%c%c\n", (int)(permission >> 24 & 0xff), (int)(permission >> 16 & 0xff),
 		    (int)(permission >> 8 & 0xff), (int)(permission & 0xff));
 	}
-	ok = ((BOOL (*)(id, SEL, id, id *))objc_msgSend)(session, sel_registerName("setCategory:error:"), category, &error);
-	printf("record_test: the category play-and-record: %s%s\n", ok ? "set" : "NOT SET: ", ok ? "" : text(error));
+	/* AVAudioSessionCategoryOptionDefaultToSpeaker = 0x8 */
+	ok = ((BOOL (*)(id, SEL, id, unsigned long, id *))objc_msgSend)(session, sel_registerName("setCategory:withOptions:error:"),
+	    category, to_speaker ? 0x8ul : 0ul, &error);
+	printf("record_test: the category play-and-record%s: %s%s\n", to_speaker ? " to the speaker" : "", ok ? "set" : "NOT SET: ",
+	    ok ? "" : text(error));
 	if (!ok) {
 		return false;
 	}
@@ -321,7 +326,7 @@ main(int argc, char **argv)
 	if (argc > 3 && strcmp(argv[2], "vibrate") == 0) {
 		vibrate_at = atof(argv[3]);
 	}
-	if (!session_up()) {
+	if (!session_up(argc > 2 && strcmp(argv[2], "speaker") == 0)) {
 		return 1;
 	}
 	keys[0] = CFSTR("AVFormatIDKey");

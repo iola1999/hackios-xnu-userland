@@ -26,10 +26,11 @@
  *   "Actuator"  one output of two channels: the iPhone's Taptic Engine, on which iOS plays its
  *               haptics as waveforms (through the chain 'd22_actuator_general'); its samples go to
  *               the kernel's motor driver, /dev/annibale-haptic (see actuator_write())
- *   "Codec"     one input of one channel: on an iPhone, the audio codec that the built-in
+ *   "Codec"     one input of four channels: on an iPhone, the audio codec that the built-in
  *               microphones are on, of which the virtual audio device makes the built-in microphone
- *               port; its samples come from the kernel, /dev/annibale-mic (the phone's main
- *               microphone, boot-arg mic=4), which listens only while this input runs (see codec_read())
+ *               port; the samples of all four come from the kernel, /dev/annibale-mic (the phone's
+ *               main microphone, boot-arg mic=4), which listens only while this input runs (see
+ *               audio_plugin_codec.inc)
  *
  * CoreAudio's own null device ("Null_Device", described in the framework's Info.plist, playing
  * into nowhere) stays as it is: it is the only device the virtual audio device takes while it
@@ -45,11 +46,11 @@
  * The speaker's output has a volume control, as the iPhone's own speaker has: what is set on it
  * goes to the kernel (ioctl ANNIBALE_AUDIO_SET_VOLUME), which sets the amplifiers' level by it -- on
  * the phone, so far under the loudest it allows. Its scale is 48 dB in a straight line of
- * decibels, 3 dB for each of iOS's sixteen steps; 0 is silence. What iOS does with it (the phone,
- * 15 October): the virtual audio device sets it once, to its top (0 dB), when it takes the
- * device, and leaves it there -- its routing tables keep the iPhone X's speaker in software volume
- * mode, so the volume buttons and Control Center scale the samples themselves, and at 0 what is
- * written is silence (on which the kernel keeps the amplifiers off).
+ * decibels, 3 dB for each of iOS's sixteen steps; 0 is silence (on which the kernel keeps the
+ * amplifiers off). What iOS does with it: the virtual audio device sets it to its top (0 dB) when
+ * it takes the device, and while a route plays it follows the volume buttons and Control Center
+ * through this control in decibels (round b5r63: the volume at 0.50 is -23.0 dB, at 0.4375
+ * -26.0 dB).
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreFoundation/CFPlugInCOM.h>
@@ -206,6 +207,9 @@ enum {
 
 #define VOLUME_RANGE_DB         48.0    /* from the loudest the kernel allows down to the quietest step above 0 */
 
+/* the codec's input channels, one for each data source VirtualAudio opens on it (audio_plugin_codec.inc) */
+#define CODEC_CHANNELS          4
+
 struct device {
 	AudioObjectID object;
 	CFStringRef uid;                /* the name the virtual audio device knows it by */
@@ -223,20 +227,11 @@ static struct device devices[] = {
 	  .output_channels = ANNIBALE_AUDIO_CHANNELS, .input_channels = 2 },
 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
 	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 2 },
-	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = 1 },
+	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = CODEC_CHANNELS },
 };
 #define DEVICES                 (sizeof(devices) / sizeof(devices[0]))
 
 #define TRANSPORT_BUILT_IN      'bltn'
-/*
- * The codec's input has data sources, one for each microphone, and the virtual audio device will not
- * take a codec without them (VirtualAudio asks for kAudioDevicePropertyDataSources on its input, and
- * keeps those it knows: 'imic', 'smic', 'fmic', 'lmic', 'tmic', 'umic', 'imi1' to 'imi4'). A plug-in
- * has them as a data source control on the input, which the HAL answers those properties from. There
- * is one microphone here, at the bottom: 'imic', the iPhone's internal (bottom) one.
- */
-#define MIC_SOURCE              'imic'
-#define MIC_SOURCE_EXT          'emic'
 #define PROP_VIRTUAL_MASTER_VOL 'vmvc'
 #define MANUFACTURER            CFSTR("annibale")
 /* how often a device says where its clock is, in frames: also the largest I/O buffer the HAL will use */
@@ -250,7 +245,6 @@ static UInt64 written, refused;         /* frames since the speaker's I/O starte
 static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
 static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (iOS sets it once it routes there) */
 static UInt32 speaker_muted = 0;        /* explicit mute state on OBJECT_SPEAKER */
-static UInt32 codec_source = MIC_SOURCE;
 
 static void
 say(const char *format, ...)
@@ -355,6 +349,7 @@ release(__unused void *driver)
 }
 
 static void actuator_initialize(void);
+static void codec_initialize(void);
 
 static OSStatus
 initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef the_host)
@@ -375,6 +370,7 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 		pthread_mutex_unlock(&lock);
 	}
 	actuator_initialize();
+	codec_initialize();
 	return 0;
 }
 
@@ -411,7 +407,7 @@ struct value {
 	bool empty;
 	bool cf;                        /* a CF object: whoever is given it gets a reference of their own */
 	union {
-		UInt32 words[4];
+		UInt32 words[8];
 		Float64 number;
 		Float32 decimal;
 		CFTypeRef cf;
@@ -428,6 +424,7 @@ speaker_output_scope(UInt32 scope)
 }
 
 #include "audio_plugin_actuator.inc"
+#include "audio_plugin_codec.inc"
 
 static struct value
 property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier)
@@ -480,43 +477,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 		return v;
 	}
 	if (object == OBJECT_CODEC_SOURCE) {
-		switch (selector) {
-		case kAudioObjectPropertyBaseClass:
-			WORD(kAudioSelectorControlClassID);
-			break;
-		case kAudioObjectPropertyClass:
-			WORD(kAudioDataSourceControlClassID);
-			break;
-		case kAudioObjectPropertyOwner:
-			WORD(OBJECT_CODEC);
-			break;
-		case kAudioObjectPropertyOwnedObjects:
-			v.empty = true;
-			break;
-		case kAudioControlPropertyScope:
-			WORD(kAudioObjectPropertyScopeInput);
-			break;
-		case kAudioControlPropertyElement:
-			WORD(0);
-			break;
-		case kAudioSelectorControlPropertyCurrentItem:
-			WORD(codec_source);
-			break;
-		case kAudioSelectorControlPropertyAvailableItems:
-			LIST(MIC_SOURCE);
-			LIST(MIC_SOURCE_EXT);
-			break;
-		case kAudioSelectorControlPropertyItemName:
-			if (qualifier_size == sizeof(UInt32) && qualifier != NULL && *(const UInt32 *)qualifier == MIC_SOURCE) {
-				STRING(CFSTR("Bottom"));
-			} else if (qualifier_size == sizeof(UInt32) && qualifier != NULL &&
-			    *(const UInt32 *)qualifier == MIC_SOURCE_EXT) {
-				STRING(CFSTR("MicrophoneBuiltIn"));
-			} else {
-				STRING(CFSTR(""));
-			}
-			break;
-		}
+		codec_control_property(selector, qualifier_size, qualifier, &v);
 		return v;
 	}
 	if (object != OBJECT_PLUGIN && d == NULL) {
@@ -615,17 +576,6 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 				WORD(speaker_muted);
 			}
 			break;
-		case kAudioDevicePropertyDataSource:
-			if (d->object == OBJECT_CODEC) {
-				WORD(codec_source);
-			}
-			break;
-		case kAudioDevicePropertyDataSources:
-			if (d->object == OBJECT_CODEC) {
-				LIST(MIC_SOURCE);
-				LIST(MIC_SOURCE_EXT);
-			}
-			break;
 		case kAudioDevicePropertyDeviceIsRunning:
 			WORD(d->running != 0);
 			break;
@@ -674,6 +624,9 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
 		}
 		if (v.size == 0 && !v.empty && d->object == OBJECT_ACTUATOR) {
 			(void)actuator_device_property(address, &v);
+		}
+		if (v.size == 0 && !v.empty && d->object == OBJECT_CODEC) {
+			(void)codec_device_property(address, &v);
 		}
 	} else {
 		switch (selector) {
@@ -916,17 +869,7 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 	}
 	if (object == OBJECT_CODEC_SOURCE ||
 	    (object == OBJECT_CODEC && address->mSelector == kAudioDevicePropertyDataSource)) {
-		if (size != sizeof(UInt32)) {
-			return kAudioHardwareBadPropertySizeError;
-		}
-		UInt32 src = *(const UInt32 *)data;
-		if (src != MIC_SOURCE && src != MIC_SOURCE_EXT) {
-			return kAudioHardwareIllegalOperationError;
-		}
-		pthread_mutex_lock(&lock);
-		codec_source = src;
-		pthread_mutex_unlock(&lock);
-		return 0;
+		return codec_set_sources(size, data);
 	}
 	if (address->mSelector == kAudioStreamPropertyIsActive) {
 		if (size != sizeof(UInt32)) {
@@ -950,73 +893,6 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		       wanted->mChannelsPerFrame == format.mChannelsPerFrame && wanted->mBitsPerChannel == format.mBitsPerChannel &&
 		       (wanted->mFormatFlags & kAudioFormatFlagIsSignedInteger) ? 0 : kAudioDeviceUnsupportedFormatError;
 	}
-}
-
-/*
- * The microphone (the device "Codec"): /dev/annibale-mic is open while the input runs, and the kernel
- * listens only while it is open. A read gives what has come and never waits; what it does not
- * give is silence. Said when it starts and stops, with how much came.
- */
-static int mic = -1;
-static UInt64 mic_frames, mic_heard, mic_short;
-static int mic_peak;
-
-static void
-codec_open(void)
-{
-	const char *dev_path = "/dev/annibale-mic";
-	mic = open(dev_path, O_RDONLY | O_NONBLOCK);
-	if (mic < 0) {
-		dev_path = ANNIBALE_AUDIO_DEVICE;
-		mic = open(dev_path, O_RDONLY | O_NONBLOCK);
-	}
-	mic_frames = mic_heard = mic_short = 0;
-	mic_peak = 0;
-	say("annibale: audio: the microphone is listened to (%s: %s)\n", dev_path, mic < 0 ? strerror(errno) : "open");
-}
-
-static void
-codec_close(void)
-{
-	int old_mic = mic;
-
-	mic = -1;
-	say("annibale: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it from the kernel (peak %d of 32768), "
-	    "%llu reads short\n", mic_frames / ANNIBALE_AUDIO_RATE, mic_frames % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE,
-	    mic_heard / ANNIBALE_AUDIO_RATE, mic_heard % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE, mic_peak, mic_short);
-	if (old_mic >= 0) {
-		close(old_mic);
-	}
-}
-
-static void
-codec_read(int16_t *samples, UInt32 frames)
-{
-	int fd;
-	ssize_t got;
-	UInt32 have;
-
-	pthread_mutex_lock(&lock);
-	fd = mic;
-	got = fd >= 0 ? read(fd, samples, (size_t)frames * 2) : -1;
-	pthread_mutex_unlock(&lock);
-	have = got > 0 ? (UInt32)got / 2 : 0;
-
-	if (have > 0 && mic_heard == 0) {
-		say("annibale: audio: the microphone's first samples, %llu.%02llu s after the input started\n",
-		    mic_frames / ANNIBALE_AUDIO_RATE, mic_frames % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE);
-	}
-	for (UInt32 i = 0; i < have; i++) {
-		int v = samples[i] < 0 ? -samples[i] : samples[i];
-
-		mic_peak = v > mic_peak ? v : mic_peak;
-	}
-	if (have < frames) {
-		memset(samples + have, 0, (size_t)(frames - have) * 2);
-		mic_short += mic_heard > 0;
-	}
-	mic_frames += frames;
-	mic_heard += have;
 }
 
 static OSStatus
