@@ -91,6 +91,78 @@ caller_stride(const struct rwa_texture *texture, const struct pipe_box *box, siz
    return true;
 }
 
+/*
+ * A write into a PVRTC texture, which is RGBA8 here (air_metal_pvrtc.inc): the blocks are
+ * decoded on the processor and the texels uploaded. What a write of one is, by Metal's rules and
+ * by what an Apple GPU does with the same bytes (air_metal_pvrtc.inc says how that was measured):
+ *
+ *   - it covers a whole level of one slice. The debug layer says so for -replaceRegion: ("origin.x
+ *     must be 0 (full image) for %s", "size.width(%lu) must equal width(%lu) (full image) for
+ *     %s", MetalTools _validateReplaceRegion), and a part of a level cannot be served here anyway:
+ *     the texels at its edges decode from blocks outside it, and this library keeps the texels and
+ *     not the blocks. A size rounded up to whole blocks is taken as the level;
+ *   - `stride` 0 is -replaceRegion:'s form, the level's blocks in Morton order. The driver passes
+ *     0 for every -replaceRegion: of a PVRTC texture, because an Apple GPU ignores bytesPerRow
+ *     there ("bytesPerRow must be 0 for %s" is the debug layer's rule);
+ *   - `stride` above 0 is a blit's, rows of blocks that many bytes apart, which is how an Apple GPU
+ *     reads a buffer whether or not MTLBlitOptionRowLinearPVRTC is set.
+ */
+static int
+pvrtc_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
+                    const unsigned origin[3], const unsigned size[3], const void *bytes,
+                    size_t stride, char *why, size_t why_size)
+{
+   const unsigned mtl = texture->shape.pixel_format, bw = pvrtc_block_width(mtl);
+   struct pipe_box box;
+
+   if (!resource_level(texture, &level, why, why_size) ||
+       !texture_box(texture, level, layer, NULL, NULL, &box, why, why_size))
+      return -1;
+   unsigned w = (unsigned)box.width, h = (unsigned)box.height;
+   if ((origin && (origin[0] || origin[1] || origin[2])) ||
+       (size && (size[0] < w || size[0] > ALIGN_POT(w, bw) || size[1] < h ||
+                 size[1] > ALIGN_POT(h, PVRTC_BLOCK_HEIGHT) || size[2] != 1))) {
+      say(why, why_size, "a region of %ux%ux%u texels at (%u, %u, %u) of a %ux%u level of %s: "
+                         "Metal writes a PVRTC level whole (\"origin.x must be 0 (full image)\"), "
+                         "and the texels at the edges of a part decode from blocks outside it, "
+                         "which this library does not keep",
+          size ? size[0] : w, size ? size[1] : h, size ? size[2] : 1, origin ? origin[0] : 0,
+          origin ? origin[1] : 0, origin ? origin[2] : 0, w, h, texture->format_name);
+      return -1;
+   }
+   size_t blocks_row = (size_t)DIV_ROUND_UP(w, bw) * PVRTC_BLOCK_BYTES;
+   if (stride && stride < blocks_row) {
+      say(why, why_size, "%zu bytes per row of blocks for a %ux%u level of %s, whose rows of "
+                         "blocks are %zu bytes", stride, w, h, texture->format_name, blocks_row);
+      return -1;
+   }
+
+   size_t row = (size_t)w * 4;
+   uint8_t *rgba = malloc(row * h);
+   if (!rgba || pvrtc_decode_level(mtl, w, h, bytes, stride, rgba, row) != 0) {
+      free(rgba);
+      say(why, why_size, "out of memory decoding a %ux%u level of %s", w, h, texture->format_name);
+      return -1;
+   }
+   texture->device->pipe->texture_subdata(texture->device->pipe, texture->res, level,
+                                          PIPE_MAP_WRITE, &box, rgba, (unsigned)row,
+                                          row * h);
+   free(rgba);
+   return 0;
+}
+
+/* What every write leaves behind: the texture counts as written, and a sampler view made before it
+ * is dropped so the next bind makes one over the new texels. */
+static void
+texture_write_landed(struct rwa_texture *texture)
+{
+   texture_written(texture);
+   if (texture->view)
+      state_invalidate_view(texture->device, texture->view);
+   if (texture->chroma && texture->chroma->view)
+      state_invalidate_view(texture->device, texture->chroma->view);
+}
+
 int
 rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
                   const unsigned origin[3], const unsigned size[3], const void *bytes,
@@ -170,6 +242,13 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
                          "into it", texture->format_name, texture->res->nr_samples);
       return -1;
    }
+   if (pvrtc_format(texture->shape.pixel_format)) {
+      if (pvrtc_texture_write(texture, level, layer, origin, size, bytes, stride, why,
+                              why_size) != 0)
+         return -1;
+      texture_write_landed(texture);
+      return 0;
+   }
    if (!resource_level(texture, &level, why, why_size) ||
        !texture_box(texture, level, layer, origin, size, &box, why, why_size) ||
        !caller_stride(texture, &box, stride, &row, why, why_size))
@@ -191,11 +270,7 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
                                           PIPE_MAP_WRITE, &box, bytes, row,
                                           row * util_format_get_nblocksy(texture->res->format,
                                                                          box.height));
-   texture_written(texture);
-   if (texture->view)
-      state_invalidate_view(texture->device, texture->view);
-   if (texture->chroma && texture->chroma->view)
-      state_invalidate_view(texture->device, texture->chroma->view);
+   texture_write_landed(texture);
    return 0;
 }
 
@@ -246,6 +321,15 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
                          "shader's read(coord, sample) or with a resolve, and neither is "
                          "this call", texture->format_name, texture->res->nr_samples,
           texture->res->nr_samples);
+      return -1;
+   }
+   /* Metal's -getBytes: gives a PVRTC level back as the blocks that were written (an Apple GPU
+    * returns the very bytes -replaceRegion: was given), and this library keeps only the texels
+    * they decode to. */
+   if (pvrtc_format(texture->shape.pixel_format)) {
+      say(why, why_size, "reading texels out of a %s texture: Metal gives a PVRTC level back as "
+                         "its blocks, and this library keeps the RGBA8 texels the blocks decoded "
+                         "to, not the blocks", texture->format_name);
       return -1;
    }
    if (!resource_level(texture, &level, why, why_size) ||
@@ -386,7 +470,7 @@ rwa_depth_read(struct rwa_texture *texture, unsigned level, unsigned layer,
  * for a negative R and 64 for a negative G. A depth texture is sampled as RenderBox's depth
  * values, z times 2^32: R is the whole part times four (0 to 63), G the fraction, and B is 255
  * where the value is 64 or more. A stencil-only, multisample or compressed texture is refused
- * with -1.
+ * with -1; a PVRTC texture is sampled as the RGBA8 its blocks decoded to.
  * Mapping for reading waits for the work that writes the texture, so a call between two draws
  * splits their batch.
  */

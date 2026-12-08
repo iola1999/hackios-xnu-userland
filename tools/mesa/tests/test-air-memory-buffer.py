@@ -72,6 +72,14 @@ struct pipe_transfer {
    int dummy;
 };
 
+/* The formats here are in texels: a row of blocks is a row of texels. */
+static unsigned
+util_format_get_nblocksy(unsigned format, unsigned height)
+{
+   (void)format;
+   return height;
+}
+
 struct pipe_context {
    int dummy;
 };
@@ -439,6 +447,8 @@ def extract_production_c() -> str:
         "struct annibale_memory_request {",
         "static uint64_t\nrows_hash(",
     )
+    # (declared ahead for the upload and download paths, which this harness does not take)
+    tex_slice = tex_slice.replace("static size_t buffer_texture_span(const struct rwa_buffer_texture *b);\n", "")
     # air_metal.c: rwa_buffer_map and rwa_buffer_destroy.
     map_slice = extract_slice(air_src, "void *\nrwa_buffer_map(", "size_t\nrwa_buffer_size(")
     destroy_slice = extract_slice(

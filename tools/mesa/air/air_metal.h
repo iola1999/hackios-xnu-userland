@@ -186,6 +186,12 @@ int rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t 
  * Pixels in and out, which is -replaceRegion:... and -getBytes:... on the Metal side. The
  * region is given in texels and `stride` in bytes per row of the caller's memory; a stride
  * of 0 means tightly packed. 0, or -1 and a sentence.
+ *
+ * A PVRTC texture (MTLPixelFormatPVRTC_*, 160-167) is RGBA8 here and a write decodes its
+ * blocks. The write covers a whole level, and `stride` says which order the blocks are in:
+ * 0 is -replaceRegion:'s, the level's blocks in Morton order, which the driver passes for
+ * every -replaceRegion: of one; above 0 is a blit's, rows of blocks that many bytes apart.
+ * rwa_texture_read refuses one by name, since Metal gives back blocks and none are kept.
  */
 int rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
 		      const unsigned origin[3], const unsigned size[3], const void *bytes,

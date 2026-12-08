@@ -87,6 +87,19 @@ static const struct rwa_pixel_format rwa_pixel_formats[] = {
    { 151, "MTLPixelFormatBC6H_RGBUfloat",    PIPE_FORMAT_BPTC_RGB_UFLOAT },
    { 152, "MTLPixelFormatBC7_RGBAUnorm",     PIPE_FORMAT_BPTC_RGBA_UNORM },
    { 153, "MTLPixelFormatBC7_RGBAUnorm_sRGB", PIPE_FORMAT_BPTC_SRGBA },
+   /* PVRTC is the one family here that is NOT the identity on memory: the Adreno has no PVRTC,
+    * so the texture is RGBA8 (sRGB for the _sRGB four) and its blocks are decoded on the
+    * processor when they are written (air_metal_pvrtc.inc, pvrtc_texture_write). The shape keeps
+    * the Metal format, which is what the write path and every refusal read.
+    */
+   { 160, "MTLPixelFormatPVRTC_RGB_2BPP",       PIPE_FORMAT_R8G8B8A8_UNORM },
+   { 161, "MTLPixelFormatPVRTC_RGB_2BPP_sRGB",  PIPE_FORMAT_R8G8B8A8_SRGB },
+   { 162, "MTLPixelFormatPVRTC_RGB_4BPP",       PIPE_FORMAT_R8G8B8A8_UNORM },
+   { 163, "MTLPixelFormatPVRTC_RGB_4BPP_sRGB",  PIPE_FORMAT_R8G8B8A8_SRGB },
+   { 164, "MTLPixelFormatPVRTC_RGBA_2BPP",      PIPE_FORMAT_R8G8B8A8_UNORM },
+   { 165, "MTLPixelFormatPVRTC_RGBA_2BPP_sRGB", PIPE_FORMAT_R8G8B8A8_SRGB },
+   { 166, "MTLPixelFormatPVRTC_RGBA_4BPP",      PIPE_FORMAT_R8G8B8A8_UNORM },
+   { 167, "MTLPixelFormatPVRTC_RGBA_4BPP_sRGB", PIPE_FORMAT_R8G8B8A8_SRGB },
    /* ASTC LDR and sRGB: Metal numbers the sRGB sizes from 186 and the LDR ones from 204 in
     * the same order. */
 #define ASTC(k, w, h) \

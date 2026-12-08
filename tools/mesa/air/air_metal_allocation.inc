@@ -48,9 +48,6 @@ pixel_format_refusal(unsigned f)
       return "MTLPixelFormatBGRA4Unorm, which Metal.framework's own enumeration carries at "
              "44 and this device's MTLPixelFormat.h does not declare at all: a format no "
              "public header names is one whose layout nothing here can read";
-   if (f >= 160 && f <= 167)
-      return "one of the PVRTC compressed formats, whose texels come in blocks this library "
-             "cannot make";
    if (f >= 170 && f <= 183)
       return "one of the EAC or ETC2 compressed formats, whose texels come in blocks this "
              "library cannot make";
@@ -90,9 +87,90 @@ struct rwa_surface_import {
    unsigned offset, row_bytes, kms_handle;
 };
 
+/*
+ * Metal's own rules for a PVRTC texture, in the words of Metal.framework's descriptor validation
+ * (its __cstring in the iOS 26 shared cache; the check reads the format table's PVRTC flag, then
+ * the type, then width & (width - 1) and width == height):
+ *
+ *   "PVRTC 3D textures are not supported"
+ *   "MTLTextureDescriptor: compressed pixel formats require texture type of
+ *    MTLTextureType2D[Array] or MTLTextureTypeCube[Array]."
+ *   "MTLTextureDescriptor has a PVRTC pixel format (%s) set with non-square and/or non-power of
+ *    two dimensions."
+ *
+ * Every level of such a texture is then a square power of two too, which is what the Morton
+ * order of its blocks needs (pvrtc_level_grid).
+ */
+static bool
+pvrtc_shape_fits(const struct rwa_texture_shape *shape, const char *type_name,
+                 const char *format_name, char *why, size_t why_size)
+{
+   unsigned height = shape->height ? shape->height : 1;
+
+   if (shape->type == RWA_TYPE_3D) {
+      say(why, why_size, "a %s of %s: Metal's own rule is \"PVRTC 3D textures are not "
+                         "supported\"", type_name, format_name);
+      return false;
+   }
+   if (shape->type != RWA_TYPE_2D && shape->type != RWA_TYPE_2D_ARRAY &&
+       shape->type != RWA_TYPE_CUBE && shape->type != RWA_TYPE_CUBE_ARRAY) {
+      say(why, why_size, "a %s of %s: Metal's own rule is \"compressed pixel formats require "
+                         "texture type of MTLTextureType2D[Array] or MTLTextureTypeCube[Array]\"",
+          type_name, format_name);
+      return false;
+   }
+   if (shape->width != height || shape->width == 0 || (shape->width & (shape->width - 1))) {
+      say(why, why_size, "a %ux%u %s: Metal's own rule is \"MTLTextureDescriptor has a PVRTC "
+                         "pixel format (%s) set with non-square and/or non-power of two "
+                         "dimensions\"", shape->width, height, format_name, format_name);
+      return false;
+   }
+   return true;
+}
+
+/* The descriptor as it was asked for, in front of every refusal, so that a format or a shape
+ * this library does not serve is identifiable from the one line the driver prints. */
+static void
+texture_shape_summary(const struct rwa_texture_shape *shape, char *out, size_t out_size)
+{
+   const struct rwa_pixel_format *fmt = pixel_format(shape->pixel_format);
+   const char *type_name = texture_type_name(shape->type);
+   char type[32] = "";
+
+   if (!type_name)
+      snprintf(type, sizeof(type), "texture type %u", shape->type);
+   snprintf(out, out_size, "pixel format %u (%s), %s, %ux%ux%u, %u levels, arrayLength %u, "
+                           "sampleCount %u, usage 0x%x", shape->pixel_format,
+            fmt ? fmt->name : "not served", type_name ? type_name : type, shape->width,
+            shape->height, shape->depth, shape->mip_levels, shape->array_length,
+            shape->sample_count, shape->usage);
+}
+
+static struct rwa_texture *
+texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
+             const struct rwa_surface_import *import, char *why, size_t why_size);
+
 static struct rwa_texture *
 texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shape,
                  const struct rwa_surface_import *import, char *why, size_t why_size)
+{
+   char reason[1024] = "", described[256];
+   struct rwa_texture *texture = texture_make(device, shape, import, reason, sizeof(reason));
+
+   if (!texture) {
+      if (shape) {
+         texture_shape_summary(shape, described, sizeof(described));
+         say(why, why_size, "%s: %s", described, reason);
+      } else {
+         say(why, why_size, "%s", reason);
+      }
+   }
+   return texture;
+}
+
+static struct rwa_texture *
+texture_make(struct rwa_device *device, const struct rwa_texture_shape *shape,
+             const struct rwa_surface_import *import, char *why, size_t why_size)
 {
    if (!shape) {
       say(why, why_size, "a texture with no descriptor");
@@ -133,6 +211,20 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     */
    bool multisample = shape->type == RWA_TYPE_2D_MULTISAMPLE ||
                       shape->type == RWA_TYPE_2D_MULTISAMPLE_ARRAY;
+
+   /* A PVRTC texture is RGBA8 here and only an upload makes its texels (air_metal_pvrtc.inc),
+    * so memory somebody else writes cannot be one: nothing would decode what they write. Metal
+    * refuses the buffer-backed case itself ("Linear textures do not support compressed pixel
+    * formats"); an IOSurface of PVRTC blocks is refused here for the same reason. */
+   bool pvrtc = pvrtc_format(shape->pixel_format);
+   if (pvrtc && !pvrtc_shape_fits(shape, type_name, fmt->name, why, why_size))
+      return NULL;
+   if (pvrtc && import) {
+      say(why, why_size, "%s over imported memory: its texels are decoded from blocks when they "
+                         "are uploaded, and memory another writer fills is never uploaded",
+          fmt->name);
+      return NULL;
+   }
 
    /*
     * What an imported surface can be, and every one of these is a refusal rather than a
@@ -365,8 +457,10 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       write = false;
 
    /* A compressed texture is written by the processor or by a blit from a buffer and only
-    * sampled: freedreno has no image or render target binding for a block format. */
-   bool compressed = util_format_is_compressed(fmt->pipe);
+    * sampled: freedreno has no image or render target binding for a block format. A PVRTC
+    * texture is RGBA8 here but keeps Metal's rule, since neither a shader nor a pass could
+    * write it as blocks. */
+   bool compressed = util_format_is_compressed(fmt->pipe) || pvrtc;
    if (compressed && (shape->usage & (RWA_USAGE_SHADER_WRITE | RWA_USAGE_RENDER_TARGET))) {
       say(why, why_size, "a %s of %s with MTLTextureUsageShaderWrite or RenderTarget: a "
                          "compressed format can only be sampled", type_name, fmt->name);

@@ -46,7 +46,9 @@ HARNESS = r"""
 
 struct pipe_context { int dummy; };
 struct pipe_transfer { int dummy; };
-struct pipe_resource { unsigned width0, height0; };
+struct pipe_resource { unsigned width0, height0, format; };
+/* The formats here are in texels: a row of blocks is a row of texels. */
+static unsigned util_format_get_nblocksy(unsigned format, unsigned height) { (void)format; return height; }
 struct rwa_buffer_texture;
 struct rwa_device {
     struct pipe_context *pipe;
@@ -131,6 +133,7 @@ static inline void mark_written(struct rwa_texture *t) {
     }
 }
 
+static size_t buffer_texture_span(const struct rwa_buffer_texture *b);
 __AIR_FUNCS__
 
 static struct rwa_buffer_texture *make_wrapper(struct rwa_device *dev, struct rwa_buffer *buf,

@@ -605,18 +605,17 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * emits fetches for the inputs the shader has -- which is the ordinary case of a GL
     * program with more arrays enabled than it reads.
     *
-    * A reference is taken for the driver, not handed to it out of ours.
-    *
-    * set_vertex_buffers TAKES OWNERSHIP of the reference in the pipe_vertex_buffer:
-    * both drivers here pass take_ownership=true to util_set_vertex_buffers_* (softpipe
-    * in sp_state_vertex.c, freedreno in freedreno_state.c), so a caller that passes
-    * its own only reference has given it away and must not release it again. This did
-    * release it again -- the pipeline's destroy unreferenced render->vbuf -- which
-    * freed the quad out from under a context still holding it, and softpipe's own
-    * teardown then decremented a dead reference. It aborted on
-    * `pipe_reference_described: count != -1` in 53 of the corpus's 255 drawn fragment
-    * shaders and not in the other 202, which is what a use-after-free looks like when
-    * the assert only fires if the freed slab happens to hold a zero at that offset.
+    * The resources in the pipe_vertex_buffer entries are borrowed, not referenced.
+    * In Mesa 26, set_vertex_buffers takes references of its own and leaves the caller's
+    * alone: freedreno (freedreno_state.c) and softpipe (sp_state_vertex.c) both go
+    * through util_set_vertex_buffers_mask, which calls pipe_vertex_buffer_reference, and
+    * the GL state tracker hands over its buffer objects' resources unreferenced
+    * (st_atom_array.cpp). The rwa_buffer and the pipeline keep theirs for the length of
+    * this call; afterwards the context's reference keeps a buffer alive until its slot
+    * is rebound or cleared (rwa_render_destroy). A reference taken here would be one per
+    * stream per draw that nothing releases: the resource is never destroyed and its GEM
+    * handle never closed. tools/mesa/tests/test-air-vertex-buffer-refs.py checks this
+    * against the Mesa tree.
     */
    /*
     * The streams, when the stage fetches attributes: one pipe_vertex_buffer per slot
@@ -633,17 +632,17 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       nvb = MIN2(vst->stream_count, (unsigned)PIPE_MAX_ATTRIBS);
       for (unsigned k = 0; k < nvb; k++) {
          if (k == RWA_MAX_VERTEX_BUFFERS) {
-            pipe_resource_reference(&vbs[k].buffer.resource, render->vbuf);
+            vbs[k].buffer.resource = render->vbuf;
             continue;
          }
          if (!(vst->stream_mask & (1u << k)))
             continue;
          const struct rwa_vertex_stream *s = &draw->vertex_streams[k];
          vbs[k].buffer_offset = (unsigned)s->offset;
-         pipe_resource_reference(&vbs[k].buffer.resource, s->buffer->res);
+         vbs[k].buffer.resource = s->buffer->res;
       }
    } else {
-      pipe_resource_reference(&vbs[0].buffer.resource, render->vbuf);
+      vbs[0].buffer.resource = render->vbuf;
    }
    /* Elements first, buffers second, which is the order p_context.h requires of a
     * frontend: "Frontends MUST call set_vertex_buffers after bind_vertex_elements_state

@@ -762,6 +762,7 @@ texture_type_name(unsigned type)
  * claims. What that cannot see is which of the two columns Apple meant, because both
  * ends of it are ours -- and that is exactly the part the screen settled.
  */
+#include "air_metal_pvrtc.inc"
 #include "air_metal_formats.inc"
 
 #include "air_metal_allocation.inc"

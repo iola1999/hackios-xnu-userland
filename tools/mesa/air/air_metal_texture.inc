@@ -212,12 +212,15 @@ rwa_buffer_from_surface(struct rwa_device *device, int surface_id, size_t size, 
    return buffer_import_handle(device, &whandle, size, NULL, false, what, why, why_size);
 }
 
+static size_t buffer_texture_span(const struct rwa_buffer_texture *b);
+
 /* Where the texture's rows lie in the buffer, or NULL when they do not fit in it. */
 static char *
 buffer_texture_bytes(struct rwa_buffer_texture *backing, char *why, size_t why_size)
 {
    struct rwa_buffer *source = backing->source;
-   unsigned height = backing->texture->res->height0;
+   unsigned height = util_format_get_nblocksy(backing->texture->res->format,
+                                              backing->texture->res->height0);
    size_t row = (size_t)backing->row_bytes;
 
    if (!source->map) {
@@ -263,7 +266,7 @@ static int
 buffer_texture_upload(struct rwa_buffer_texture *backing, char *why, size_t why_size)
 {
    const char *bytes = buffer_texture_bytes(backing, why, why_size);
-   size_t span = (size_t)backing->row_bytes * backing->texture->res->height0;
+   size_t span = buffer_texture_span(backing);
    struct pipe_context *pipe = backing->texture->device->pipe;
    struct pipe_transfer *transfer = NULL;
    uint64_t h;
@@ -305,7 +308,7 @@ buffer_texture_download(struct rwa_buffer_texture *backing, char *why, size_t wh
    if (!bytes || rwa_texture_read(backing->texture, 0, 0, NULL, NULL, bytes,
                                   backing->row_bytes, why, why_size) != 0)
       return -1;
-   size_t span = (size_t)backing->row_bytes * backing->texture->res->height0;
+   size_t span = buffer_texture_span(backing);
    if (backing->source->mirror) {
       memcpy((char *)backing->source->mirror + backing->offset, bytes, span);
       backing->source->mirror_hashed = false;
@@ -393,13 +396,22 @@ rwa_texture_from_buffer(struct rwa_device *device, const struct rwa_texture_shap
       say(why, why_size, "a texture over a buffer needs both a device and the buffer");
       return NULL;
    }
-   if (!shape || shape->type != RWA_TYPE_2D || shape->mip_levels > 1 ||
-       shape->array_length > 1 || shape->sample_count > 1) {
-      say(why, why_size, "a texture over a buffer is a single-sample 2D texture with one "
-                         "level; what was asked for has %u level(s), %u slice(s) and %u "
-                         "sample(s) of type %u", shape ? shape->mip_levels : 0,
-          shape ? shape->array_length : 0, shape ? shape->sample_count : 0,
-          shape ? shape->type : 0);
+   if (!shape) {
+      say(why, why_size, "a texture over a buffer with no descriptor");
+      return NULL;
+   }
+   char described[256];
+   texture_shape_summary(shape, described, sizeof(described));
+   if (shape->type != RWA_TYPE_2D || shape->mip_levels > 1 || shape->array_length > 1 ||
+       shape->sample_count > 1) {
+      say(why, why_size, "%s: a texture over a buffer is a single-sample 2D texture with one "
+                         "level", described);
+      return NULL;
+   }
+   if (pvrtc_format(shape->pixel_format)) {
+      say(why, why_size, "%s: a texture over a buffer reads the buffer's bytes as texels, and "
+                         "Metal's own rule is \"Linear textures do not support compressed pixel "
+                         "formats\"", described);
       return NULL;
    }
    struct rwa_texture *texture = buffer_texture_alias(device, shape, source, offset, row_bytes);
@@ -460,6 +472,17 @@ rwa_texture_view(struct rwa_texture *texture, unsigned mtl_format, unsigned firs
    if (!fmt) {
       say(why, why_size, "a view of a %s as pixel format %u, which is %s",
           texture->format_name, mtl_format, pixel_format_refusal(mtl_format));
+      return NULL;
+   }
+   /* A PVRTC texture is RGBA8 here, so the block test below would let it be viewed as any 32-bit
+    * format and let an RGBA8 texture be viewed as PVRTC. Metal views PVRTC only as itself or its
+    * sRGB twin, the formats numbered 2n and 2n + 1 from 160. */
+   bool from_pvrtc = pvrtc_format(texture->shape.pixel_format);
+   bool to_pvrtc = pvrtc_format(mtl_format);
+   if ((from_pvrtc || to_pvrtc) &&
+       (from_pvrtc != to_pvrtc || texture->shape.pixel_format / 2 != mtl_format / 2)) {
+      say(why, why_size, "a view of a %s as %s: a PVRTC texture is viewed as itself or its sRGB "
+                         "twin and nothing else", texture->format_name, fmt->name);
       return NULL;
    }
    enum pipe_format from = texture_format(texture);
@@ -722,7 +745,10 @@ buffer_textures_forget(struct rwa_buffer *buffer)
 static size_t
 buffer_texture_span(const struct rwa_buffer_texture *b)
 {
-   return (size_t)b->row_bytes * b->texture->res->height0;
+   /* Rows of texels is rows of blocks in a compressed format: the bytes a row covers are
+    * the caller's row_bytes either way, and the row count is what changes. */
+   unsigned rows = util_format_get_nblocksy(b->texture->res->format, b->texture->res->height0);
+   return (size_t)b->row_bytes * rows;
 }
 
 static bool

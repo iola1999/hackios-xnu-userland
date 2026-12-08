@@ -743,6 +743,13 @@ rwa_render_create_linked(struct rwa_device *device,
                             "the colours", i, fmt->name);
          return NULL;
       }
+      /* RGBA8 underneath (air_metal_formats.inc), so the GPU would say yes; Metal renders into
+       * no compressed format, and texture_make gives a PVRTC texture no render target binding. */
+      if (pvrtc_format(shape->color_format[i])) {
+         say(why, why_size, "colour attachment %u is %s: a compressed format is only sampled, "
+                            "and no pass renders into one", i, fmt->name);
+         return NULL;
+      }
       unsigned q = samples > 1 ? samples : 0;
       bool supported;
       if (device->software) {

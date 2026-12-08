@@ -213,6 +213,17 @@ copy_texture_box(struct rwa_texture *texture, unsigned level, unsigned slice,
       say(why, why_size, "texture copy region is out of bounds");
       return false;
    }
+   /* A PVRTC texture holds the RGBA8 its blocks decoded to (air_metal_pvrtc.inc), and a whole
+    * level copied as texels is the same image the blocks would make. A part is not: its edge
+    * texels decode from blocks around it in the destination. Metal copies PVRTC whole levels
+    * only ("sourceOrigin.x must be 0 (full image) for %s", MetalTools' copy validation). */
+   if (pvrtc_format(texture->shape.pixel_format) &&
+       (origin[0] || origin[1] || size[0] != width || size[1] != height)) {
+      say(why, why_size, "a copy of %ux%u texels at (%u, %u) of a %ux%u level of %s: Metal copies "
+                         "a PVRTC level whole (\"sourceOrigin.x must be 0 (full image)\")",
+          size[0], size[1], origin[0], origin[1], width, height, texture->format_name);
+      return false;
+   }
    *box = (struct pipe_box){ .x = origin[0], .y = origin[1], .z = abs_slice,
                             .width = size[0], .height = size[1], .depth = 1 };
    return true;
