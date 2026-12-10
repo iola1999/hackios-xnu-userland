@@ -276,6 +276,8 @@ launchservices_rebuild_once(void)
 	printf("  first boot with the OS cryptex grafted: %d LaunchServices database files removed for lsd to rebuild\n", removed);
 }
 
+static int var_on_flash;                /* this boot: /private/var is the APFS data volume of darwin_var */
+
 static int
 mount_writable(void)
 {
@@ -289,7 +291,7 @@ mount_writable(void)
 	printf("\n-- writable filesystem --\n");
 	kind = var_is_apfs();
 	if (kind > 0) {
-		ok = mount("apfs", "/private/var", 0, (void *)"/dev/disk1s2") == 0;
+		ok = var_on_flash = mount("apfs", "/private/var", 0, (void *)"/dev/disk1s2") == 0;
 		if (ok) {
 			printf("  mounted the APFS data volume on /private/var (/dev/disk1s2)\n");
 		} else {
@@ -517,6 +519,42 @@ restore_var(void)
 		(void)fsync(vfd);
 		close(vfd);
 	}
+}
+
+/*
+ * The baseband firmware images, where the links of the boot volume's firmware folder lead
+ * (userland/mkbbfw.py, TARGET): bin/bbfw_extract (src/boot/bbfw_extract.c) writes the ones the
+ * data volume lacks out of the system volume's zip, as the restore does on an iPhone. It runs
+ * before launchd, so CommCenter's BBUpdater finds every image the first time it boots the modem;
+ * with every image in place it only compares their sizes with the zip's. It is a dynamic program,
+ * for zlib: run after test_dynamic, which shows that dyld and the shared cache work.
+ */
+#define BBFW_ZIP        "/usr/standalone/update/Mav25.Release.bbfw"
+#define BBFW_IMAGES     "/private/var/annibale/baseband/Mav25"
+
+static void
+baseband_images(void)
+{
+	char program[128];
+	char *argv[] = { program, BBFW_ZIP, BBFW_IMAGES, NULL };
+	char *envp[] = { NULL };
+	struct stat st;
+	int status = 0;
+	pid_t pid;
+
+	strcpy(program, in_image("/bin/bbfw_extract"));
+	if (!flash_root_mode || !var_on_flash || stat(program, &st) != 0) {
+		return;         /* the links are in the boot volume of a flash root only (build.sh FLASHBOOT=1) */
+	}
+	printf("\n-- baseband firmware --\n");
+	pid = fork();
+	if (pid == 0) {
+		execve(argv[0], argv, envp);
+		printf("  execve %s: %s\n", argv[0], strerror(errno));
+		_exit(127);
+	}
+	check(pid > 0 && wait4(pid, &status, 0, NULL) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	    "the baseband firmware images on the data volume");
 }
 
 /*

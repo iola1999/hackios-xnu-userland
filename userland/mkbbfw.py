@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Put the MAV25 baseband firmware folder into the boot volume, where CommCenter's baseband manager looks for it.
 
-usage: mkbbfw.py IOS_ROOTFS BOOT_TREE [--out DIR] [--copy] [--link TARGET] [--prefs DIR]
+usage: mkbbfw.py IOS_ROOTFS BOOT_TREE [--copy] [--link TARGET] [--prefs DIR]
        mkbbfw.py --prefs DIR
 
 BOOT_TREE is the root of the boot volume that init moves to /private/preboot when the iOS volume on the flash is the root
@@ -11,8 +11,9 @@ BOOT_TREE is the root of the boot volume that init moves to /private/preboot whe
 
 with Info.plist and Options.plist of the system volume's /usr/standalone/update/Mav25.Release.bbfw (a zip) as files, and
 one symbolic link per image to TARGET/<image> (default /private/var/annibale/baseband/Mav25): the images are about 204 MB
-and the boot volume, which stays in memory, has a few MiB. --out DIR extracts the images into DIR, to be copied to
-TARGET on the data volume; --copy puts the images themselves into the folder instead of links. Every file of the zip
+and the boot volume, which stays in memory, has a few MiB. init puts the images into TARGET at boot, out of the same zip
+on the system volume, before launchd starts CommCenter (src/boot/bbfw_extract.c, run by baseband_images in
+src/boot/init_mount.inc); --copy puts the images themselves into the folder instead of links. Every file of the zip
 other than the two plists is an image here, the way the restore saves them; IMAGES are the ones BBUpdater checks.
 
 --prefs DIR writes DIR/com.apple.AppleBasebandManager.plist (build.sh: root/etc). A line of var.skel.extra copies it to
@@ -121,7 +122,7 @@ def folder(boot_tree):
 def main(argv):
     args = list(argv)
     options = {}
-    for flag in ("--out", "--link", "--prefs"):
+    for flag in ("--link", "--prefs"):
         if flag in args:
             i = args.index(flag)
             options[flag] = args[i + 1]
@@ -160,18 +161,9 @@ def main(argv):
                 entry.write_bytes(bbfw.read(name))
             else:
                 os.symlink(f"{options.get('--link', TARGET)}/{name}", entry)
-        size = 0
-        if "--out" in options:
-            out = Path(options["--out"])
-            out.mkdir(parents=True, exist_ok=True)
-            for name in images:
-                data = bbfw.read(name)
-                (out / name).write_bytes(data)
-                size += len(data)
     version = info.get("com.apple.EmbeddedSoftwareRestore.Baseband.Version", "?")
     where = "files" if copy else f"links to {options.get('--link', TARGET)}"
-    print(f"  baseband firmware {version}: {dest.relative_to(boot_tree)}, {len(images)} images as {where}"
-          + (f"; {size} bytes of images in {options['--out']}" if "--out" in options else ""))
+    print(f"  baseband firmware {version}: {dest.relative_to(boot_tree)}, {len(images)} images as {where}")
 
 
 if __name__ == "__main__":

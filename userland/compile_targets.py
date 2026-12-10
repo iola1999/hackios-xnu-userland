@@ -67,6 +67,7 @@ TARGETS = [
 
     # 2. General dynamic executables & diagnostics
     {"name": "hello_dyn", "type": "exe", "sources": ["src/tests/hello_dyn.c"], "flags": ["-O1"]},
+    {"name": "bbfw_extract", "type": "exe", "sources": ["src/boot/bbfw_extract.c"], "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-lz"]},
     {"name": "svc_test", "type": "exe", "sources": ["src/tests/svc_test.c"], "flags": ["-O1", "-framework", "CoreFoundation"]},
     {"name": "surf_test", "type": "exe", "sources": ["src/tests/surf_test.c"], "flags": ["-O1", "-Wno-four-char-constants", "-framework", "CoreFoundation", "-framework", "IOSurface"]},
     {

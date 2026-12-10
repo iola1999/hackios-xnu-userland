@@ -52,11 +52,10 @@ class FirmwareFolderTest(unittest.TestCase):
             self.assertFalse((dest / "Info.plist").is_symlink())
             self.assertEqual(os.readlink(dest / "qdsp6sw.mbn"), "/private/var/annibale/baseband/Mav25/qdsp6sw.mbn")
 
-    def test_out_extracts_the_images_and_copy_puts_them_in_place(self):
+    def test_link_names_another_target_and_copy_puts_the_images_in_place(self):
         with tempfile.TemporaryDirectory() as directory:
-            rootfs, boot, out = make_rootfs(directory), Path(directory) / "boot", Path(directory) / "out"
-            self.assertEqual(run(rootfs, boot, "--out", out, "--link", "/elsewhere").returncode, 0)
-            self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(mkbbfw.IMAGES + ("restorexbl_sc.elf", "pt.mbn")))
+            rootfs, boot = make_rootfs(directory), Path(directory) / "boot"
+            self.assertEqual(run(rootfs, boot, "--link", "/elsewhere").returncode, 0)
             self.assertEqual(os.readlink(boot / FOLDER / "tz.mbn"), "/elsewhere/tz.mbn")
             self.assertEqual(run(rootfs, boot, "--copy").returncode, 0)
             self.assertEqual((boot / FOLDER / "tz.mbn").read_bytes(), b"\x7fELFtz.mbn")

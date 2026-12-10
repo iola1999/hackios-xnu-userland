@@ -1042,6 +1042,7 @@ main(int argc, char **argv, char **envp)
 		}
 		test_dynamic();
 	}
+	baseband_images();
 
 	printf("\n=== %d checks, %d failed ===\n", checks, failures);
 	/* daemons that do not run as root get the console as their standard error too */
