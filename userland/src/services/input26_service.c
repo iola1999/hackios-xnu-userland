@@ -152,7 +152,14 @@ enum ann_finger_state {
 static struct {
 	enum ann_finger_state state;
 	double x, y;
+	uint32_t id;
 } fingers[MAX_FINGERS];
+
+/* Every touch gets an identity of its own: UIKit and backboardd use it to tell a new
+ * contact from the last one.  A constant identity makes the next contact look like a
+ * continuation of the finished one: drags still scroll, but a stationary tap has no
+ * POSITION event to keep it alive, so it is never delivered as a fresh began/ended pair. */
+static uint32_t next_finger_id = 1;
 
 static CFNumberRef
 number(int value)
@@ -507,6 +514,7 @@ send_touch(IOHIDServiceClientRef screen, const struct annibale_touch *t, uint64_
 		bool edge = fingers[f].x < EDGE_SIDE || fingers[f].x > 1 - EDGE_SIDE || fingers[f].y < EDGE_TOP ||
 		    fingers[f].y > 1 - EDGE_BOTTOM;
 		fingers[f].state = edge ? ANN_FINGER_ACTIVE_EDGE : ANN_FINGER_ACTIVE_INNER;
+		fingers[f].id = next_finger_id++;
 		was_edge = edge;
 	}
 	for (unsigned i = 0; i < MAX_FINGERS; i++) {
@@ -517,8 +525,36 @@ send_touch(IOHIDServiceClientRef screen, const struct annibale_touch *t, uint64_
 	if (type != ANNIBALE_TOUCH_MOVE) {
 		hand_change |= DIGITIZER_IDENTITY;
 	}
+	/* A finger arrives in the digitizer's range before it touches: the controllers send a
+	 * range event first, and UIKit's tap recognizer wants that transition. With range and
+	 * touch in one event a stationary tap is never a fresh began/ended pair -- drags still
+	 * work, taps on icons do not. Announce the range, then the touch below. */
+	if (type == ANNIBALE_TOUCH_DOWN && !was_active) {
+		IOHIDEventRef hover = IOHIDEventCreateDigitizerEvent(NULL, t->time, DIGITIZER_HAND, 0, 0,
+		    DIGITIZER_RANGE | DIGITIZER_IDENTITY, 0, fingers[f].x, fingers[f].y, 0, 0, 0, 1, 0, 0);
+
+		if (hover != NULL) {
+			IOHIDEventRef hover_finger = IOHIDEventCreateDigitizerFingerEvent(NULL, t->time, f + 1,
+			    fingers[f].id, DIGITIZER_RANGE | DIGITIZER_IDENTITY, fingers[f].x, fingers[f].y, 0,
+			    0, 0, 1, 0, 0);
+
+			IOHIDEventSetIntegerValue(hover, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
+			IOHIDEventSetIntegerValue(hover, FIELD_IS_BUILT_IN, 1);
+			if (hover_finger != NULL) {
+				IOHIDEventSetIntegerValue(hover_finger, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
+				IOHIDEventAppendEvent(hover, hover_finger, 0);
+				CFRelease(hover_finger);
+			}
+			IOHIDVirtualServiceClientDispatchEvent(screen, hover);
+			CFRelease(hover);
+		}
+	}
+	/* The hand stays in range through the lift: its range goes 0 in the separate range-out
+	 * below. Turning range and touch off in one event reads as a cancel to UIKit, and a
+	 * cancel never ends in touch-up-inside -- drags and system gestures still work, a tap on
+	 * an icon or a button does not. */
 	hand = IOHIDEventCreateDigitizerEvent(NULL, t->time, DIGITIZER_HAND, 0, 0, hand_change, 0, fingers[f].x,
-	    fingers[f].y, 0, 0, 0, any, any, 0);
+	    fingers[f].y, 0, 0, 0, 1, any, 0);
 	if (!hand) _exit(1);
 	IOHIDEventSetIntegerValue(hand, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
 	IOHIDEventSetIntegerValue(hand, FIELD_IS_BUILT_IN, 1);
@@ -528,9 +564,11 @@ send_touch(IOHIDServiceClientRef screen, const struct annibale_touch *t, uint64_
 		if (!touching && i != f) {
 			continue;
 		}
-		finger = IOHIDEventCreateDigitizerFingerEvent(NULL, t->time, i + 1, i + 2,
-		    (i == f ? change : 0) | (edge ? DIGITIZER_FROM_EDGE_TIP : 0), fingers[i].x, fingers[i].y, 0,
-		    touching ? 1.0 : 0.0, 0, touching, touching, 0);
+		finger = IOHIDEventCreateDigitizerFingerEvent(NULL, t->time, i + 1, fingers[i].id,
+		    (i == f ? change : 0) | (edge ? DIGITIZER_FROM_EDGE_TIP : 0) |
+		    ((i == f && type != ANNIBALE_TOUCH_MOVE) ? DIGITIZER_IDENTITY : 0),
+		    fingers[i].x, fingers[i].y, 0,
+		    touching ? 1.0 : 0.0, 0, 1, touching, 0);
 		if (!finger) _exit(1);
 		IOHIDEventSetIntegerValue(finger, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
 		IOHIDEventAppendEvent(hand, finger, 0);
@@ -538,6 +576,17 @@ send_touch(IOHIDServiceClientRef screen, const struct annibale_touch *t, uint64_
 	}
     Boolean dispatched = dispatch_input_event(screen, hand, sample);
 	CFRelease(hand);
+	/* All fingers are up: now the hand leaves the digitizer's range. */
+	if (type == ANNIBALE_TOUCH_UP && !any) {
+		IOHIDEventRef out = IOHIDEventCreateDigitizerEvent(NULL, t->time, DIGITIZER_HAND, 0, 0,
+		    DIGITIZER_RANGE | DIGITIZER_IDENTITY, 0, fingers[f].x, fingers[f].y, 0, 0, 0, 0, 0, 0);
+		if (out != NULL) {
+			IOHIDEventSetIntegerValue(out, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
+			IOHIDEventSetIntegerValue(out, FIELD_IS_BUILT_IN, 1);
+			IOHIDVirtualServiceClientDispatchEvent(screen, out);
+			CFRelease(out);
+		}
+	}
     if (sample) {
         bool build_valid = sample->cpu[0].result == KERN_SUCCESS && sample->cpu[1].result == KERN_SUCCESS;
         bool dispatch_valid = sample->cpu[1].result == KERN_SUCCESS && sample->cpu[2].result == KERN_SUCCESS;
