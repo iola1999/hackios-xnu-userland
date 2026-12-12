@@ -47,10 +47,13 @@
  * goes to the kernel (ioctl ANNIBALE_AUDIO_SET_VOLUME), which sets the amplifiers' level by it -- on
  * the phone, so far under the loudest it allows. Its scale is 48 dB in a straight line of
  * decibels, 3 dB for each of iOS's sixteen steps; 0 is silence (on which the kernel keeps the
- * amplifiers off). What iOS does with it: the virtual audio device sets it to its top (0 dB) when
- * it takes the device, and while a route plays it follows the volume buttons and Control Center
- * through this control in decibels (round b5r63: the volume at 0.50 is -23.0 dB, at 0.4375
- * -26.0 dB).
+ * amplifiers off). What iOS does with it depends on the route it builds: it sets this control to
+ * its top (0 dB) when a route takes the device (seen at every activation in the 2026-12-12 rounds).
+ * In the b5r63 round (2026-11-28, a fresh round volume) it then followed the volume buttons through
+ * this control in decibels (0.50 is -23.0 dB, 0.4375 is -26.0 dB); in the 2026-12-12 rounds on the
+ * long-lived v0.2.8-i10c data volume it scaled the samples instead and never moved this control
+ * after activation, buttons included, so the kernel attenuation stayed at its 3 dB offset from the
+ * control value. Which route a session gets is not yet determined.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreFoundation/CFPlugInCOM.h>
