@@ -1,0 +1,72 @@
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -426,6 +426,21 @@ struct fd_dev_info {
+       /* Whether r8g8 UBWC fast-clear work correctly. */
+       bool r8g8_faulty_fast_clear_quirk;
+ 
++      /* On A830 indexed draws with a lot of degenerate primitives (triangles or
++       * lines where two indices are equal) can cause a GPC fault: it happens
++       * once about 32768 of such primitives are processed without the
++       * WFI in between, while earlier draws are still being
++       * rasterized and no visibility stream is used. The count accumulates
++       * over draws and instances, and indirect draws are affected too.
++       *
++       * The fault happens only when HW itself discards such primitives early.
++       * Upstream (e9532f4a, QCTDD11454083) needs the workaround only with KGSL:
++       * the msm kernel sets PC_CHICKEN_BITS_3 bit 20 and loads firmware with
++       * the rest of the fix. AnnibaleGPU leaves bit 20 clear and loads the stock
++       * firmware, so both drivers here keep it.
++       */
++      bool indexed_draw_degenerate_prims_quirk;
++
+       /* a750 has a bug where writing and then reading a UBWC-compressed UAV
+        * requires flushing UCHE. This is reproducible in many CTS tests, for
+        * example dEQP-VK.image.load_store.with_format.2d.*.
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1400,7 +1400,8 @@ add_gpus([
+          # prefetch off the same read returns the field (bo51,
+          # docs/progress/2026-10-31-boot-order-and-performance.md). Upstream already turns it
+          # off for the A810 and a8xx_gen2, and its A810 note says the A830 may need it too.
+-         GPUProps(has_early_preamble = False, has_fs_tex_prefetch = False)],
++         GPUProps(has_early_preamble = False, has_fs_tex_prefetch = False,
++                  indexed_draw_degenerate_prims_quirk = True)],
+         num_ccu = 6,
+         num_slices = 3,
+         tile_align_w = 96,
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -3523,8 +3523,13 @@ tu6_emit_rast(struct tu_cs *cs,
+ 
+    tu_cs_emit_regs(cs, VPC_RAST_CNTL(CHIP, polygon_mode));
+ 
++   enum a6xx_polygon_mode pc_polygon_mode = polygon_mode;
++   if (CHIP == A8XX && pc_polygon_mode == POLYMODE6_TRIANGLES &&
++       cs->device->physical_device->info->props.indexed_draw_degenerate_prims_quirk)
++      pc_polygon_mode = POLYMODE6_LINES;
++
+    tu_cs_emit_regs(cs,
+-                   PC_DGEN_RAST_CNTL(CHIP, polygon_mode));
++                   PC_DGEN_RAST_CNTL(CHIP, pc_polygon_mode));
+ 
+    if (CHIP >= A8XX)
+       tu_cs_emit_regs(cs, GRAS_RAST_CNTL(CHIP, polygon_mode));
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_rasterizer.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_rasterizer.cc
+@@ -96,7 +96,15 @@ __fd6_setup_rasterizer_stateobj(struct fd_context *ctx,
+    }
+ 
+    crb.add(VPC_RAST_CNTL(CHIP, mode));
+-   crb.add(PC_DGEN_RAST_CNTL(CHIP, mode));
++
++   /* With LINES, PC hands degenerate triangles on, to be rejected as zero-area
++    * ones, instead of discarding them itself (indexed_draw_degenerate_prims_quirk).
++    */
++   enum a6xx_polygon_mode pc_mode = mode;
++   if (CHIP == A8XX && mode == POLYMODE6_TRIANGLES &&
++       ctx->screen->info->props.indexed_draw_degenerate_prims_quirk)
++      pc_mode = POLYMODE6_LINES;
++   crb.add(PC_DGEN_RAST_CNTL(CHIP, pc_mode));
+ 
+    if (CHIP >= A8XX)
+       crb.add(GRAS_RAST_CNTL(CHIP, mode));

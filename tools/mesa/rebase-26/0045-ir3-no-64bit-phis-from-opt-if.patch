@@ -1,0 +1,24 @@
+--- a/src/freedreno/ir3/ir3_context.c
++++ b/src/freedreno/ir3/ir3_context.c
+@@ -146,7 +146,7 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
+        * empty (e.g., when lowering predicates) so make sure ifs are in that
+        * canonical form again.
+        */
+-      NIR_PASS(_, ctx->s, nir_opt_if, 0);
++      NIR_PASS(_, ctx->s, nir_opt_if, nir_opt_if_avoid_64bit_phis);
+    }
+ 
+    NIR_PASS(progress, ctx->s, nir_convert_to_lcssa, true, true);
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -390,7 +390,9 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+          OPT(s, nir_opt_copy_prop);
+          OPT(s, nir_opt_dce);
+       }
+-      progress |= OPT(s, nir_opt_if, nir_opt_if_optimize_phi_true_false);
++      progress |= OPT(s, nir_opt_if,
++                      nir_opt_if_optimize_phi_true_false |
++                         nir_opt_if_avoid_64bit_phis);
+       progress |= OPT(s, nir_opt_loop_unroll);
+       progress |= OPT(s, nir_opt_remove_phis);
+       progress |= OPT(s, nir_opt_undef);

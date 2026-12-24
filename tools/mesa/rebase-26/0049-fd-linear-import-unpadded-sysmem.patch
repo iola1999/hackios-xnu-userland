@@ -1,0 +1,38 @@
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+@@ -325,6 +325,16 @@ layout_resource_for_handle(struct fd_resource *rsc, struct winsys_handle *handle
+       return false;
+    }
+ 
++   /* HackiOS: an imported linear texture (e.g., over a larger MTLBuffer or a
++    * multi-plane IOSurface) has no 4-row vertical padding after its last row
++    * even when the underlying BO extends further. Draw it in sysmem so GMEM
++    * 16x4 BLIT events never read or write past its rows.
++    */
++   if (rsc->layout.tile_mode == TILE6_LINEAR && !rsc->layout.ubwc &&
++       (prsc->last_level > 0 ||
++        util_format_get_nblocksy(prsc->format, prsc->height0) % 4 != 0))
++      rsc->sysmem_only = true;
++
+    return true;
+ }
+ 
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -756,8 +756,14 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+       if (rsc->sysmem_only)
+          sysmem = true;
+    }
+-   if (pfb->zsbuf.texture && pfb->zsbuf.first_layer < pfb->zsbuf.last_layer)
+-      sysmem = true;
++   if (pfb->zsbuf.texture) {
++      if (pfb->zsbuf.first_layer < pfb->zsbuf.last_layer)
++         sysmem = true;
++      struct fd_resource *rsc = fd_resource(pfb->zsbuf.texture);
++      if ((!rsc->layout.tile_mode && rsc->layout.pitch0 % (16 * rsc->layout.cpp)) ||
++          rsc->sysmem_only)
++         sysmem = true;
++   }
+ 
+    /* Tessellation doesn't seem to support tiled rendering so fall back to
+     * bypass.

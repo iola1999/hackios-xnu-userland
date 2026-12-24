@@ -62,3 +62,18 @@ PATH="$(brew --prefix bison)/bin:$PATH" CC=clang CXX=clang++ \
 ```
 
 该测试不访问 GPU。它验证编译不再中止以及指令选择形状；`CLZ_B` 对输入 0 的硬件结果仍需真机数值探针复核。
+
+## 5. ir3 与 A830 补丁栈回归（`0041`～`0049`）
+
+`test-ir3-a830-fixes.py` 从经 SHA-256 校验的 Mesa 26.2.5 发布包出发，先以 `--fuzz=0` 应用全量既有 K90 补丁栈（`tools/mesa/*.patch` 与 `rebase-26/0000*`～`0040*`）并构建 `ir3-a830-fixes.c` 与 `fd6-a830-fixes.cc`，验证 11 项基线缺陷全部复现；再以 `--fuzz=0` 依次应用 `0041`～`0049`，编译检查 `libfreedreno.a`、`tu_shader.cc.o`、`tu_pipeline.cc.o` 及两个测试程序，并验证全部 12 项修复检查通过。
+
+运行方式与第 1 节相同：
+
+```sh
+PATH="$(brew --prefix bison)/bin:$PATH" CC=clang CXX=clang++ \
+  out/ir3-test-venv/bin/python tools/mesa/tests/test-ir3-a830-fixes.py \
+  --archive ../hackios-xnu-kernel/xnu-deps/build/mesa/mesa-26.2.5.tar.xz \
+  --work-dir out/ir3-a830-fixes --jobs 4
+```
+
+该测试在宿主机离线运行，覆盖范围包括特殊寄存器 `(last)` 过滤、编译失败返回错误（未处理 intrinsic、死循环、工作组波数超限与可变工作组放行）、计算着色器 `samgq` 拆分为 `samgp0-3`、64 位常量基址大偏移、禁止 `nir_opt_if` 还原 64 位 phi、`getfiberid` lane 读取、循环出口 `(jp)` 保留、A830 `PC_DGEN_RAST_CNTL` 寄存器编码以及大 BO 内非 4 行对齐线性导入的 `sysmem_only` 判定。实际 GPU 硬件执行结果待设备上线后在真机轮次复核。

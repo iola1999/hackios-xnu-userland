@@ -105,6 +105,8 @@ OSStatus start(CFTypeRef object, void *session, CMVideoDimensions size, CFDictio
     NSDictionary *attributes = @{
         (id)kCVPixelBufferWidthKey: @(size.width), (id)kCVPixelBufferHeightKey: @(size.height),
         (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (id)kCVPixelBufferBytesPerRowAlignmentKey: @(128),
+        (id)kCVPixelBufferPlaneAlignmentKey: @(4096),
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
     };
     return VTEncoderSessionSetPixelBufferAttributes(session, (CFDictionaryRef)attributes);
