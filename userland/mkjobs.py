@@ -160,7 +160,7 @@ DENY = ('watchdog', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'softwareupdate',
         'obliterat', 'storage_mounter', 'com.apple.fud', 'sepd', 'seputil', 'ReportCrash',
         'lockdown', 'audio', 'jetsamproperties',
         'purplebuddy', 'restore', 'usb', 'dockaccessoryd',
-        'mobileassetd', 'bird',
+        'bird',
         # these start, crash and are asked for again, over and over. (aggregated, which was among them, is where
         # iOS 16 keeps its power log -- com.apple.powerlog.plxpclogger.xpc and the rest -- that Settings > Battery
         # waits for; it now runs through a session.)
@@ -185,6 +185,7 @@ assert not any(word in 'com.apple.fairplaydeviceidentityd' for word in DENY), "f
 assert not any(word in 'com.apple.nsurlsessiond' for word in DENY), "nsurlsessiond must not be in DENY"
 assert not any(word in 'com.apple.akd' for word in DENY), "akd must not be in DENY"
 assert not any(word in 'com.apple.avconferenced' for word in DENY), "avconferenced must not be in DENY"
+assert not any(word in 'com.apple.mobileassetd' for word in DENY), "mobileassetd must not be in DENY"
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
@@ -395,6 +396,10 @@ if rest:
                 retained['com.apple.bg.system.task'] = fastpass
         for key in startup_triggers:
             job.pop(key, None)
+        # spaceattributiond gates on DeviceTree filesystems:e-apfs, which cannot be advertised
+        # without triggering usermanagerd's e-APFS earlyboot disknode panic on MiniAPFS.
+        if label == 'com.apple.spaceattributiond':
+            job.pop('_LimitLoadToDeviceTree', None)
         if retained:
             job['LaunchEvents'] = retained
         if label == 'com.apple.timed':
