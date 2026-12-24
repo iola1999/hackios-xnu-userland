@@ -21,6 +21,7 @@ usage: write-tests.py [-k] [TEST ...]       (-k: keep the images in the work dir
 """
 import hashlib
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -83,10 +84,12 @@ def make_tree(at):
             f.write(bytes(rng.randrange(256) for _ in range(size)))
 
 
-def make_image(path, compress=False):
+def make_image(path, compress=False, blocks=None):
     tree = os.path.join(WORK, 'tree')
     make_tree(tree)
     argv = [sys.executable, os.path.join(HERE, 'mkapfs.py'), '-o', path]
+    if blocks:
+        argv += ['--blocks', str(blocks)]
     if compress:
         argv.append('-z')
     argv.append('data=' + tree)
@@ -979,8 +982,39 @@ def test_wfs_ops():
         'container is sound every time' + ('' if ok else ' (after %d):\n%s' % (stop, ck)))
 
 
+def tree_visits(image, path):
+    """Nodes looked at (read or in the cache) while every file under path is read 4096 bytes at a time."""
+    env = dict(os.environ, APFS_TOOL_CHUNK=str(BS))
+    p = subprocess.run([TOOL, 'census', image, path], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    m = re.search(r'(\d+) blocks read, (\d+) cache hits', p.stdout.decode('utf-8', 'replace'))
+    return int(m.group(1)) + int(m.group(2)) if p.returncode == 0 and m else None
+
+
+def test_fragmented():
+    """A file in thousands of pieces, as one written while others are: finding the piece at an
+    offset must not go through those before it."""
+    img = make_image(os.path.join(WORK, 'fragmented.apfs'), blocks=8192)
+    visits = {}
+    for n in (500, 2000):
+        lines = ['mkdir /f%d 0755' % n, 'create /f%d/a 0644' % n, 'create /other%d 0644' % n]
+        for i in range(n):
+            lines += ['write /f%d/a %d %d %d' % (n, i * BS, i + 1, BS),
+                      'write /other%d %d %d %d' % (n, i * BS, i + 1, BS)]
+        rc, out, res = do(img, lines)
+        say(rc == 0 and set(res) == {'ok'}, '%d blocks written to each of two files in turn' % n)
+        ok, why = all_agree(img, '/f%d/a' % n, b''.join(gen_bytes(i + 1, BS) for i in range(n)))
+        say(ok, '  every reader reads them back' + ('' if ok else ': ' + why))
+        visits[n] = tree_visits(img, '/f%d' % n)
+    ok, ck = read_apfsck(img, crash=False)
+    say(ok, 'apfsck finds the container consistent' + ('' if ok else ':\n' + ck))
+    per = {n: v / n for n, v in visits.items() if v is not None}
+    say(len(per) == 2 and per[2000] < per[500] * 2, 'reading four times as many pieces costs the same for each: '
+        + ', '.join('%d pieces %.1f nodes a read' % (n, per[n]) for n in sorted(per)))
+
+
 TESTS = {
     'baseline': test_baseline,
+    'fragmented': test_fragmented,
     'transaction': test_transaction,
     'writes': test_writes,
     'wfs-ops': test_wfs_ops,
