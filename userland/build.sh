@@ -201,7 +201,7 @@ for d in $EXTRA_SHARE; do
 done
 
 if [ -d $IOS/rootfs/usr/lib ]; then
-	for t in hello_dyn bbfw_extract svc_test svcprobe surf_test drawable_test anntouch annsh gnsslog annsig framewatch lsprobe mg_test \
+	for t in hello_dyn bbfw_extract svc_test svcprobe surf_test drawable_test anntouch annsh gnsslog irtool annsig framewatch lsprobe mg_test \
 		cpu_test cow_test cg_test metal_dev metal_stubdev metal_drv_test ubo_test metal_caps metal_props orientd \
 		shm_test apfs_mmap_test dpw_test fhw_test vol_ls snap_test font_test metal_test net_test store_test \
 		battery_test keychain_test attn_test wifipw_test a80211_test sound_test torch_test camera_test camera_avtest \
@@ -307,6 +307,21 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		(cd obj/ipa && python3 -m zipfile -c ../AnnibaleGPS.ipa Payload)
 		rm -rf obj/ipa
 		echo "  AnnibaleGPS.ipa: $(du -sk obj/AnnibaleGPS.ipa | cut -f1) KB for trollstorehelper"
+	fi
+
+	if [ -f obj/annibale_remote ]; then
+		rm -rf obj/AnnibaleRemote.app obj/ipa obj/AnnibaleRemote.ipa
+		mkdir -p obj/AnnibaleRemote.app obj/ipa/Payload
+		cp obj/annibale_remote obj/AnnibaleRemote.app/AnnibaleRemote
+		cp src/apps/ir_app.plist obj/AnnibaleRemote.app/Info.plist
+		printf 'APPL????' > obj/AnnibaleRemote.app/PkgInfo
+		if [ "$(uname)" = Darwin ]; then
+			/usr/bin/codesign --force --sign - --entitlements obj/.deps/annibale_remote.entitlements obj/AnnibaleRemote.app
+		fi
+		cp -a obj/AnnibaleRemote.app obj/ipa/Payload/
+		(cd obj/ipa && python3 -m zipfile -c ../AnnibaleRemote.ipa Payload)
+		rm -rf obj/ipa
+		echo "  AnnibaleRemote.ipa: $(du -sk obj/AnnibaleRemote.ipa | cut -f1) KB for trollstorehelper"
 	fi
 
 	mkdir -p root/dev root/private/var root/lib

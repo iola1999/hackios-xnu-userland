@@ -1,0 +1,146 @@
+/*
+ * irtool: the infrared LED through /dev/annibale-ir.
+ *
+ * usage: irtool probe                      look at the hardware without lighting anything
+ *        irtool status                     the last frame's numbers
+ *        irtool tv KEY [FRAMES]            a Xiaomi television's key; FRAMES (1 to 18) of it in a row
+ *        irtool box N KEY                  a set-top box's key, by its set of codes (1 to 8)
+ *        irtool mitv ADDRESS COMMAND [FRAMES]      any code in Xiaomi's protocol, in hex
+ *        irtool nec B0 B1 B2 B3            any NEC code, in hex
+ *        irtool raw HZ US...               on, off, on, ... in microseconds
+ *        irtool keys                       the names of the keys
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include "ir_codes.h"
+
+static int
+usage(void)
+{
+	fprintf(stderr, "usage: irtool probe | status | keys | tv KEY [FRAMES] | box N KEY | mitv ADDRESS COMMAND [FRAMES] | "
+	    "nec B0 B1 B2 B3 | raw HZ US...\n");
+	return 2;
+}
+
+/* A number of `base` between `low` and `high`, or the end of the program. */
+static uint32_t
+number(const char *text, int base, unsigned long low, unsigned long high)
+{
+	char *end;
+	unsigned long value;
+
+	errno = 0;
+	value = strtoul(text, &end, base);
+	if (errno != 0 || end == text || *end != '\0' || text[0] == '-' || value < low || value > high) {
+		fprintf(stderr, "irtool: %s is not a number from %lu to %lu\n", text, low, high);
+		exit(2);
+	}
+	return (uint32_t)value;
+}
+
+static enum ir_key
+key_named(const char *name)
+{
+	for (int key = 0; key < IR_KEYS; key++) {
+		if (strcmp(name, ir_key_names[key]) == 0) {
+			return (enum ir_key)key;
+		}
+	}
+	fprintf(stderr, "irtool: no key %s (see irtool keys)\n", name);
+	exit(2);
+}
+
+static void
+show(const struct annibale_ir_status *s)
+{
+	printf("step %u, frames %u, errors %u\n", s->step, s->frames, s->errors);
+	printf("found: pins %#x %#x %#x %#x, vote %#x, firmware %#x, fifo off %u, dma on %u\n", s->pins[0], s->pins[1], s->pins[2],
+	    s->pins[3], s->clock_vote, s->firmware, s->fifo_off, s->dma_on);
+	printf("sources:");
+	for (int i = 0; i < 8; i++) {
+		printf(" %u", s->source_hz[i]);
+	}
+	printf("\nclock: %u Hz / %u, carrier %u/%u samples\n", s->engine_hz, s->divider, s->high, s->period);
+	printf("last: %u samples, %u words, dma %#x, engine %#x, %u us\n", s->samples, s->words, s->dma_status, s->irq_status,
+	    s->elapsed_us);
+}
+
+int
+main(int argc, char **argv)
+{
+	struct annibale_ir_frame frame = { 0 };
+	struct annibale_ir_status status;
+	const char *what = argc > 1 ? argv[1] : "";
+	unsigned long request = ANNIBALE_IR_SEND;
+	bool known = true;
+	int device;
+
+	if (strcmp(what, "keys") == 0) {
+		for (int key = 0; key < IR_KEYS; key++) {
+			printf("%s%s", ir_key_names[key], key + 1 < IR_KEYS ? " " : "\n");
+		}
+		return 0;
+	}
+	if (strcmp(what, "probe") == 0 && argc == 2) {
+		request = ANNIBALE_IR_PROBE;
+	} else if (strcmp(what, "status") == 0 && argc == 2) {
+		request = ANNIBALE_IR_STATUS;
+	} else if (strcmp(what, "tv") == 0 && (argc == 3 || argc == 4)) {
+		enum ir_key key = key_named(argv[2]);
+
+		known = ir_tv_frame(&frame, key);
+		if (argc == 4) {
+			ir_mitv(&frame, key == IR_POWER ? 0x3c : 0x86, (uint8_t)ir_tv_codes[key], number(argv[3], 10, 1, 18));
+		}
+	} else if (strcmp(what, "box") == 0 && argc == 4) {
+		known = ir_box_frame(&frame, number(argv[2], 10, 1, IR_BOXES) - 1, key_named(argv[3]), false);
+	} else if (strcmp(what, "mitv") == 0 && (argc == 4 || argc == 5)) {
+		ir_mitv(&frame, (uint8_t)number(argv[2], 16, 0, 255), (uint8_t)number(argv[3], 16, 0, 255),
+		    argc == 5 ? number(argv[4], 10, 1, 18) : 3);
+	} else if (strcmp(what, "nec") == 0 && argc == 6) {
+		uint8_t bytes[4];
+
+		for (int i = 0; i < 4; i++) {
+			bytes[i] = (uint8_t)number(argv[2 + i], 16, 0, 255);
+		}
+		ir_nec(&frame, bytes);
+	} else if (strcmp(what, "raw") == 0 && argc >= 4 && argc - 3 <= (int)ANNIBALE_IR_TIMES_MAX) {
+		frame.carrier_hz = number(argv[2], 10, ANNIBALE_IR_CARRIER_MIN, ANNIBALE_IR_CARRIER_MAX);
+		for (int i = 3; i < argc; i++) {
+			frame.times_us[frame.count++] = number(argv[i], 10, ANNIBALE_IR_TIME_MIN, ANNIBALE_IR_TOTAL_MAX);
+		}
+	} else {
+		return usage();
+	}
+	if (!known) {
+		fprintf(stderr, "irtool: the code of that key is not known\n");
+		return 1;
+	}
+
+	device = open(ANNIBALE_IR_DEVICE, O_RDWR);
+	if (device < 0) {
+		fprintf(stderr, "irtool: %s: %s\n", ANNIBALE_IR_DEVICE, strerror(errno));
+		return 1;
+	}
+	if (request == ANNIBALE_IR_SEND) {
+		int error = ioctl(device, ANNIBALE_IR_SEND, &frame) != 0 ? errno : 0;
+
+		printf("irtool: %s\n", error != 0 ? strerror(error) : "sent");
+		if (ioctl(device, ANNIBALE_IR_STATUS, &status) == 0) {
+			show(&status);
+		}
+		return error != 0;
+	}
+	if (ioctl(device, request, &status) != 0) {
+		fprintf(stderr, "irtool: %s\n", strerror(errno));
+		return 1;
+	}
+	show(&status);
+	return status.step > ANNIBALE_IR_STEP_OK;
+}
