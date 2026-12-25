@@ -17,7 +17,7 @@
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `-listen` | `127.0.0.1:8099` | 监听地址 |
-| `-home` | 可执行文件旁的 `sapd-home`（存在时） | 设为 `HOME`，ipatool 在其下的 `Library/Caches/ipatool` 读写缓存 |
+| `-home` | 可执行文件旁的 `sapd-home`（存在时） | 设为 `HOME`，不存在时自动创建；ipatool 在其下的 `Library/Caches/ipatool` 读写缓存 |
 | `-hwid` | `020000000001` | SAP 硬件标识，十六进制，1～20 字节；默认值为本地管理型合成地址 |
 | `-prefetch` | 关 | 下载并校验 Apple 资产后退出，供 `build.sh` 使用 |
 
@@ -26,8 +26,10 @@
 在 macOS 宿主上运行：
 
 ```sh
-userland/src/sapd/build.sh OUT_DIR          # iOS arm64
-userland/src/sapd/build.sh --host OUT_DIR   # macOS，供宿主验证
+userland/src/sapd/build.sh --no-assets OUT_DIR          # 仅编 iOS arm64 sapd（根盘与 Release 打包默认入口）
+userland/src/sapd/build.sh OUT_DIR                      # iOS arm64 sapd 并预拉取 sapd-home
+userland/src/sapd/build.sh --host OUT_DIR               # macOS，供宿主验证
+userland/src/sapd/build.sh --source-archive FILE.tar.gz # 打包 sapd + ipatool + Unicorn 对应源码包
 ```
 
 宿主依赖：Go（ipatool 模块要求 1.25 及以上；脚本默认通过 `GOTOOLCHAIN` 使用 go1.25.5）、带 iPhoneOS SDK 的 Xcode；iOS 构建另需 `cmake` 与 `ninja`。
@@ -64,8 +66,9 @@ OUT_DIR/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/CoreFP.icxs
 - 翻译缓存是 1 GiB 的匿名读写映射，执行前用 `mprotect` 切换为可读可执行，不使用 `MAP_JIT`。运行环境需允许匿名页改为可执行并执行未签名页面。
 - SAP 握手访问 `s.mzstatic.com` 与 `fpinit.itunes.apple.com`。TLS 证书校验使用系统 Security 框架，域名解析使用系统解析器。
 
-## 4. 许可与入库边界
+## 4. 许可与分发边界
 
-- ipatool 使用 MIT 许可。
-- Unicorn 使用 GPL-2.0 许可，iOS 版 `sapd` 静态链接 Unicorn。可执行文件只在本地构建，不提交到仓库；随镜像分发时须按 GPL-2.0 一并提供对应源码。
-- Apple 资产在构建时下载或从本地缓存复制，不提交到仓库。
+- ipatool 使用 MIT 许可（[`LICENSE.ipatool.txt`](LICENSE.ipatool.txt)）。
+- Unicorn 使用 GPL-2.0 许可（[`LICENSE.unicorn.GPL-2.0.txt`](LICENSE.unicorn.GPL-2.0.txt)），iOS 版 `sapd` 静态链接 Unicorn。可执行文件只在本地或发版时构建，不提交到 Git 仓库。
+- `userland/build.sh`（`FLASHBOOT=1`）默认调用 `build.sh --no-assets` 将 `sapd` 装入启动卷 `flashboot.apfs` 的 `/bin/sapd`（运行期挂载在 `/private/preboot/bin/sapd`，避开内核后方 128 MiB 内的 `root.apfs` 窗口上限）；`tools/k90auto/package.py` 默认（`MESCAL=1`）核对启动卷中的 `/bin/sapd` 并以 `-home /private/var/annibale-sapd/sapd-home` 开机后台自启。`sapd` 作为独立进程仅经 `127.0.0.1:8099` HTTP 套接字通信。`tools/release/build-release.py` 发版时随包附带上述两份许可证，并同步生成完整对应源码包 `hackios-k90-vX.Y.Z-sapd-src.tar.gz`。
+- Apple 资产不提交到 Git 仓库，也不打入根盘或 Release 压缩包；设备上首次连网启动时由 `sapd`（`ipatool` `internal/sap/assets`）按固定偏移与 SHA-256 从 Apple 官方更新服务器拉取并持久化缓存至 `/private/var/annibale-sapd/sapd-home`。

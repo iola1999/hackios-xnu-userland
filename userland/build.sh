@@ -52,6 +52,21 @@ IOS=${IOS:-../ios26}
 CACHE=$IOS/23G90__iPhone18,3
 DSC=dyld_shared_cache_arm64e
 V=26
+
+stage_sapd() {
+	local dest_dir=$1
+	mkdir -p obj/sapd "$dest_dir"
+	local stamp=obj/sapd/inputs.sha256
+	local current
+	current=$(shasum -a 256 src/sapd/main.go src/sapd/build.sh src/sapd/sapd.entitlements)
+	if [ ! -f obj/sapd/sapd ] || [ "$(cat "$stamp" 2>/dev/null)" != "$current" ]; then
+		sh src/sapd/build.sh --no-assets obj/sapd
+		printf '%s\n' "$current" > "$stamp"
+	fi
+	cp obj/sapd/sapd "$dest_dir/sapd"
+	chmod 0755 "$dest_dir/sapd"
+}
+
 if [ -n "$FLASHBOOT_ONLY" ]; then
 	[ -n "$FLASHBOOT" ] || { echo "build.sh: FLASHBOOT_ONLY=1 requires FLASHBOOT=1" >&2; exit 1; }
 	[ "$CRYPTEXES" = flash ] || { echo "build.sh: FLASHBOOT_ONLY=1 requires CRYPTEXES=flash" >&2; exit 1; }
@@ -59,9 +74,10 @@ if [ -n "$FLASHBOOT_ONLY" ]; then
 	trap 'rm -rf "$boot_tree"' EXIT
 	$CC -Ilibmini -c libmini/mini.c -o "$boot_tree/mini.o"
 	$CC -c libmini/start.S -o "$boot_tree/start.o"
-	mkdir -p "$boot_tree/root"/{sbin,annibale,dev,flash,Cryptexes/OS,Cryptexes/App}
+	mkdir -p "$boot_tree/root"/{sbin,bin,annibale,dev,flash,Cryptexes/OS,Cryptexes/App}
 	$CC -Ilibmini $LD -o "$boot_tree/root/sbin/launchd" src/boot/stage0.c "$boot_tree/mini.o" "$boot_tree/start.o"
 	sign_adhoc "$boot_tree/root/sbin/launchd"
+	[ "${SAPD-1}" = 0 ] || stage_sapd "$boot_tree/root/bin"
 	python3 mkbbfw.py $IOS/rootfs "$boot_tree/root"   # the baseband firmware directory ABM looks for under /private/preboot
 	python3 ../tools/apfs/mkapfs.py -z -o flashboot.apfs "Boot=$boot_tree/root"
 	[ -z "$CHECK" ] || ../tools/apfs/check-image.sh flashboot.apfs "Boot=$boot_tree/root"
@@ -565,9 +581,10 @@ python3 ../tools/apfs/mkapfs.py -z --plain fw -o root$V.apfs annibale=root | tai
 # --- the RAM part of a boot off the flash: FLASHBOOT=1 -> flashboot.apfs --------------------------------
 if [ -n "$FLASHBOOT" ] && [ -f "$CACHE/$DSC" ]; then
 	rm -rf flashboot flashboot.os
-	mkdir -p flashboot/sbin flashboot/annibale flashboot/dev flashboot/flash flashboot/Cryptexes/OS flashboot/Cryptexes/App
+	mkdir -p flashboot/sbin flashboot/bin flashboot/annibale flashboot/dev flashboot/flash flashboot/Cryptexes/OS flashboot/Cryptexes/App
 	cp obj/stage0 flashboot/sbin/launchd
 	sign_adhoc flashboot/sbin/launchd
+	[ "${SAPD-1}" = 0 ] || stage_sapd flashboot/bin
 	python3 mkbbfw.py $IOS/rootfs flashboot
 
 	if [ "$CRYPTEXES" != flash ]; then

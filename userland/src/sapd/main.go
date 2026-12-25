@@ -31,7 +31,7 @@ const (
 	certificateURL = "https://s.mzstatic.com/sap/setupCert.plist"
 	sapVersion     = 200
 	maxInput       = 1 << 20
-	setupTimeout   = 2 * time.Minute
+	setupTimeout   = 5 * time.Minute
 )
 
 type service struct {
@@ -148,9 +148,11 @@ func (s *service) handleSign(w http.ResponseWriter, r *http.Request) {
 
 // useHome points HOME, and with it os.UserCacheDir, at the directory that
 // holds the Apple asset cache. Without -home, a sapd-home directory next to
-// the executable is used when present.
+// the executable is used when present; an explicit -home directory is created
+// when missing so ipatool can populate the cache on first network boot.
 func useHome(home string) error {
-	if home == "" {
+	explicit := home != ""
+	if !explicit {
 		executable, err := os.Executable()
 		if err != nil {
 			return err
@@ -167,6 +169,12 @@ func useHome(home string) error {
 	home, err := filepath.Abs(home)
 	if err != nil {
 		return err
+	}
+
+	if explicit {
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			return err
+		}
 	}
 
 	log.Printf("HOME=%s", home)
