@@ -1,6 +1,10 @@
 /*
- * Remote control codes as the on and off times /dev/annibale-ir takes, for irtool.c and ir_app.m.
- * Where the codes come from: docs/plan/2026-12-25-ir-remote-app-design.md (3 and 4) in the top-level repository.
+ * Remote control protocol encoders and legacy Xiaomi TV / China Mobile STB tables for /dev/annibale-ir.
+ *
+ * Legacy Xiaomi TV and China Mobile set-top box tables preserve exact timing parity with
+ * docs/plan/2026-12-25-ir-remote-app-design.md. Additional protocol encoders (NECx/Samsung32,
+ * Sony SIRC 12/15/20-bit, Philips RC5/RC5X) follow public protocol specifications and are
+ * cross-checked in tools/tests/test-ir-codes.py.
  */
 #ifndef IR_CODES_H
 #define IR_CODES_H
@@ -15,15 +19,28 @@ enum ir_key {
 	IR_POWER, IR_UP, IR_DOWN, IR_LEFT, IR_RIGHT, IR_OK, IR_BACK, IR_HOME, IR_MENU, IR_VOLUME_UP, IR_VOLUME_DOWN,
 	IR_MUTE, IR_SOURCE, IR_SETTINGS, IR_CHANNEL_UP, IR_CHANNEL_DOWN,
 	IR_0, IR_1, IR_2, IR_3, IR_4, IR_5, IR_6, IR_7, IR_8, IR_9,
+	IR_SPEED, IR_SWING, IR_MODE, IR_TIMER,
 	IR_KEYS
 };
 
 static const char *const ir_key_names[IR_KEYS] = {
 	"power", "up", "down", "left", "right", "ok", "back", "home", "menu", "vol+", "vol-",
 	"mute", "source", "settings", "ch+", "ch-", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+	"speed", "swing", "mode", "timer",
 };
 
-/* A command as the tables keep it: 0 where the key is not known, otherwise the code with bit 8 set. */
+enum ir_proto {
+	IR_PROTO_NONE = 0,
+	IR_PROTO_MITV,          /* Xiaomi 2-bit-per-gap, 38 kHz */
+	IR_PROTO_NEC,           /* Standard NEC (9000/4500 header, 32-bit LSB), 38 kHz */
+	IR_PROTO_NECX,          /* NECx / Samsung32 / TC9012 (4500/4500 header, 32-bit LSB), 38 kHz */
+	IR_PROTO_SIRC12,        /* Sony SIRC 12-bit (7b cmd + 5b addr, LSB), 40 kHz */
+	IR_PROTO_SIRC15,        /* Sony SIRC 15-bit (7b cmd + 8b addr, LSB), 40 kHz */
+	IR_PROTO_SIRC20,        /* Sony SIRC 20-bit (7b cmd + 13b addr, LSB), 40 kHz */
+	IR_PROTO_RC5,           /* Philips RC5 / RC5X (Manchester 889 us, 14-bit MSB), 36 kHz */
+};
+
+/* A command as the legacy tables keep it: 0 where the key is not known, otherwise the code with bit 8 set. */
 #define IR_CODE(command)        (0x100u | (command))
 
 /* Xiaomi's televisions: address 0x86, but 0x3c for the power key. */
@@ -99,7 +116,7 @@ ir_mitv(struct annibale_ir_frame *out, uint8_t address, uint8_t command, unsigne
 	}
 }
 
-/* The rest of the 108 ms a NEC frame or repeat has to itself. */
+/* The rest of the 108 ms a NEC or NECx frame or repeat has to itself. */
 static inline void
 ir_nec_gap(struct annibale_ir_frame *out)
 {
@@ -111,16 +128,15 @@ ir_nec_gap(struct annibale_ir_frame *out)
 	out->times_us[out->count++] = 108000 - total;
 }
 
-/* NEC: four bytes, low bits first. */
 static inline void
-ir_nec(struct annibale_ir_frame *out, const uint8_t bytes[4])
+ir_nec_common(struct annibale_ir_frame *out, uint32_t hdr_mark, uint32_t hdr_space, const uint8_t bytes[4])
 {
 	uint32_t *t = out->times_us;
 
 	memset(out, 0, sizeof(*out));
 	out->carrier_hz = 38000;
-	*t++ = 9000;
-	*t++ = 4500;
+	*t++ = hdr_mark;
+	*t++ = hdr_space;
 	for (unsigned i = 0; i < 32; i++) {
 		*t++ = 560;
 		*t++ = (bytes[i / 8] >> (i % 8) & 1) ? 1690 : 560;
@@ -128,6 +144,28 @@ ir_nec(struct annibale_ir_frame *out, const uint8_t bytes[4])
 	*t++ = 560;
 	out->count = 67;
 	ir_nec_gap(out);
+}
+
+/* NEC: 9000/4500 leader, four bytes, low bits first. */
+static inline void
+ir_nec(struct annibale_ir_frame *out, const uint8_t bytes[4])
+{
+	ir_nec_common(out, 9000, 4500, bytes);
+}
+
+/* NECx / Samsung32 / TC9012: 4500/4500 leader, four bytes, low bits first. */
+static inline void
+ir_necx(struct annibale_ir_frame *out, const uint8_t bytes[4])
+{
+	ir_nec_common(out, 4500, 4500, bytes);
+}
+
+static inline void
+ir_samsung32(struct annibale_ir_frame *out, uint8_t address, uint8_t command)
+{
+	const uint8_t bytes[4] = { address, address, command, (uint8_t)~command };
+
+	ir_necx(out, bytes);
 }
 
 static inline void
@@ -142,7 +180,92 @@ ir_nec_repeat(struct annibale_ir_frame *out)
 	ir_nec_gap(out);
 }
 
-/* ---- keys ---- */
+/*
+ * Sony SIRC (12, 15, or 20 bits): 40 kHz carrier, 2400 us header mark, 600 us spaces,
+ * 1200 us mark for 1 and 600 us mark for 0, LSB first (7-bit command then address/extended).
+ * Each frame is padded to 45 ms. Sony receivers expect 3 frames per button press.
+ */
+static inline void
+ir_sirc(struct annibale_ir_frame *out, uint16_t address, uint8_t command, unsigned bits, unsigned frames)
+{
+	uint32_t payload;
+	uint32_t per_frame;
+	uint32_t *t = out->times_us;
+
+	if (bits != 12 && bits != 15 && bits != 20) {
+		bits = 12;
+	}
+	payload = ((uint32_t)(command & 0x7fu)) | (((uint32_t)address) << 7);
+	per_frame = 2u + bits * 2u;
+
+	memset(out, 0, sizeof(*out));
+	out->carrier_hz = 40000;
+	for (unsigned f = 0; f < frames && out->count + per_frame <= ANNIBALE_IR_TIMES_MAX; f++) {
+		uint32_t used = 2400u + 600u;
+
+		*t++ = 2400;
+		*t++ = 600;
+		for (unsigned i = 0; i < bits; i++) {
+			uint32_t mark = ((payload >> i) & 1u) ? 1200u : 600u;
+
+			*t++ = mark;
+			used += mark;
+			if (i + 1 < bits) {
+				*t++ = 600;
+				used += 600;
+			} else {
+				*t++ = used < 45000u ? (45000u - used) : 10000u;
+			}
+		}
+		out->count += per_frame;
+	}
+}
+
+/*
+ * Philips RC5 / RC5X: 36 kHz carrier, 889 us half-bit Manchester coding, 14 bits MSB first:
+ *   S1 (1), S2 (1 for RC5 cmd 0..63; 0 for RC5X cmd 64..127), Toggle (1b), Address (5b), Command (6b).
+ * Bit 1 = space then mark; Bit 0 = mark then space. Leading space of S1 is omitted so the frame
+ * begins with a mark. Frame is padded to 114 ms with a trailing space.
+ */
+static inline void
+ir_rc5(struct annibale_ir_frame *out, uint8_t address, uint8_t command, bool toggle)
+{
+	uint32_t s2 = ((command & 0x40u) != 0) ? 0u : 1u;
+	uint32_t word = (1u << 13) | (s2 << 12) | ((toggle ? 1u : 0u) << 11) |
+	    (((uint32_t)(address & 0x1fu)) << 6) | ((uint32_t)(command & 0x3fu));
+	bool cur_mark = true;
+	uint32_t total = 0;
+
+	memset(out, 0, sizeof(*out));
+	out->carrier_hz = 36000;
+
+	/* Emit 27 half-bits (skipping the initial idle space of S1=1). */
+	out->times_us[0] = 889;
+	out->count = 1;
+	total = 889;
+	for (int bit = 12; bit >= 0; bit--) {
+		bool one = ((word >> bit) & 1u) != 0;
+		bool halves[2] = { !one, one };
+
+		for (int h = 0; h < 2; h++) {
+			if (halves[h] == cur_mark) {
+				out->times_us[out->count - 1] += 889;
+			} else {
+				out->times_us[out->count++] = 889;
+				cur_mark = halves[h];
+			}
+			total += 889;
+		}
+	}
+	/* Ensure frame ends on a space and spans the 114 ms RC5 period. */
+	if (cur_mark) {
+		out->times_us[out->count++] = 114000u - total;
+	} else {
+		out->times_us[out->count - 1] += (114000u - total);
+	}
+}
+
+/* ---- legacy keys ---- */
 
 /* The frame of a television's key, or of what follows while it is held; false if there is no such key. */
 static inline bool

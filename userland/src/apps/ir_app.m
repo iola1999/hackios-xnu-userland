@@ -1,256 +1,438 @@
 /*
- * The remote control: a Xiaomi television and a China Mobile set-top box through the phone's infrared LED
- * (/dev/annibale-ir). The codes are ir_codes.h's.
+ * AnnibaleRemote: infrared remote control app for REDMI K90 (/dev/annibale-ir).
+ * Manages the user's saved devices, categorized device catalog picker, and navigation root.
  */
-#import <UIKit/UIKit.h>
+#import "ir_app_common.h"
 
-#include <errno.h>
-#include <fcntl.h>
-#include <stdatomic.h>
-#include <sys/ioctl.h>
+static NSString *const kSavedDevicesKey = @"savedDevices";
+static NSString *const kLegacyBoxKey = @"box";
 
-#include "ir_codes.h"
+@implementation IRSavedDevice
 
-static NSString *const kDevice = @"device";
-static NSString *const kBox = @"box";
++ (instancetype)deviceWithBrand:(const struct ir_brand *)brand name:(NSString *)name presetIndex:(NSUInteger)presetIndex
+{
+	IRSavedDevice *dev = [[IRSavedDevice alloc] init];
+	struct ir_ac_state ac = {
+		.power = NO,
+		.mode = IR_AC_COOL,
+		.temp_c = 26,
+		.fan = IR_AC_FAN_AUTO,
+		.swing = NO,
+	};
 
-static NSString *const key_titles[IR_KEYS] = {
-	@"电源", @"上", @"下", @"左", @"右", @"确定", @"返回", @"主页", @"菜单", @"音量加", @"音量减",
-	@"静音", @"信号源", @"设置", @"频道加", @"频道减", @"0", @"1", @"2", @"3", @"4", @"5", @"6", @"7", @"8", @"9",
-};
+	dev.uuid = NSUUID.UUID.UUIDString;
+	dev.brandId = [NSString stringWithUTF8String:brand->id];
+	dev.name = name;
+	dev.presetIndex = presetIndex < brand->preset_count ? presetIndex : 0;
+	dev.acState = ac;
+	return dev;
+}
 
-/* The keys that are shown as symbols; the others show their title. */
-static NSString *const key_symbols[IR_KEYS] = {
-	[IR_POWER] = @"power", [IR_UP] = @"chevron.up", [IR_DOWN] = @"chevron.down", [IR_LEFT] = @"chevron.left",
-	[IR_RIGHT] = @"chevron.right", [IR_BACK] = @"arrow.uturn.backward", [IR_HOME] = @"house",
-	[IR_MENU] = @"line.3.horizontal", [IR_VOLUME_UP] = @"speaker.plus", [IR_VOLUME_DOWN] = @"speaker.minus",
-	[IR_MUTE] = @"speaker.slash", [IR_SOURCE] = @"rectangle.on.rectangle", [IR_SETTINGS] = @"gearshape",
-	[IR_CHANNEL_UP] = @"plus", [IR_CHANNEL_DOWN] = @"minus",
-};
++ (nullable instancetype)deviceFromDictionary:(NSDictionary *)dict
+{
+	NSString *brandId = [dict[@"brandId"] isKindOfClass:[NSString class]] ? dict[@"brandId"] : nil;
+	const struct ir_brand *brand = brandId != nil ? ir_brand_by_id(brandId.UTF8String) : NULL;
 
-@interface IRViewController : UIViewController
+	if (brand == NULL) {
+		return nil;
+	}
+	IRSavedDevice *dev = [[IRSavedDevice alloc] init];
+	NSString *uuid = [dict[@"uuid"] isKindOfClass:[NSString class]] ? dict[@"uuid"] : nil;
+	NSString *name = [dict[@"name"] isKindOfClass:[NSString class]] ? dict[@"name"] : nil;
+	NSUInteger presetIdx = [dict[@"presetIndex"] isKindOfClass:[NSNumber class]] ?
+	    [dict[@"presetIndex"] unsignedIntegerValue] : 0;
+	struct ir_ac_state ac = {
+		.power = [dict[@"acPower"] isKindOfClass:[NSNumber class]] ? [dict[@"acPower"] boolValue] : NO,
+		.mode = IR_AC_COOL,
+		.temp_c = 26,
+		.fan = IR_AC_FAN_AUTO,
+		.swing = [dict[@"acSwing"] isKindOfClass:[NSNumber class]] ? [dict[@"acSwing"] boolValue] : NO,
+	};
+
+	if ([dict[@"acMode"] isKindOfClass:[NSNumber class]]) {
+		NSInteger m = [dict[@"acMode"] integerValue];
+		if (m >= 0 && m < IR_AC_MODES) {
+			ac.mode = (enum ir_ac_mode)m;
+		}
+	}
+	if ([dict[@"acTemp"] isKindOfClass:[NSNumber class]]) {
+		NSInteger t = [dict[@"acTemp"] integerValue];
+		ac.temp_c = (uint8_t)MIN(MAX(t, 16), 30);
+	}
+	if ([dict[@"acFan"] isKindOfClass:[NSNumber class]]) {
+		NSInteger f = [dict[@"acFan"] integerValue];
+		if (f >= 0 && f < IR_AC_FANS) {
+			ac.fan = (enum ir_ac_fan)f;
+		}
+	}
+
+	dev.uuid = uuid.length > 0 ? uuid : NSUUID.UUID.UUIDString;
+	dev.brandId = brandId;
+	dev.name = name.length > 0 ? name : [NSString stringWithUTF8String:brand->title];
+	dev.presetIndex = presetIdx < brand->preset_count ? presetIdx : 0;
+	dev.acState = ac;
+	return dev;
+}
+
+- (NSDictionary *)toDictionary
+{
+	return @{
+		@"uuid": self.uuid,
+		@"brandId": self.brandId,
+		@"name": self.name,
+		@"presetIndex": @(self.presetIndex),
+		@"acPower": @(self.acState.power),
+		@"acMode": @((NSInteger)self.acState.mode),
+		@"acTemp": @(self.acState.temp_c),
+		@"acFan": @((NSInteger)self.acState.fan),
+		@"acSwing": @(self.acState.swing),
+	};
+}
+
+- (nullable const struct ir_brand *)brand
+{
+	return ir_brand_by_id(self.brandId.UTF8String);
+}
+
+- (NSString *)statusSubtitle
+{
+	const struct ir_brand *brand = [self brand];
+
+	if (brand == NULL) {
+		return @"";
+	}
+	NSString *cat = [NSString stringWithUTF8String:ir_category_names[brand->category]];
+
+	if (brand->is_ac) {
+		const struct ir_ac_preset *acp = ir_ac_preset_for(brand, (unsigned)self.presetIndex);
+		if (!self.acState.power) {
+			return [NSString stringWithFormat:@"%@ · 已关机", cat];
+		}
+		if (acp != NULL && acp->proto == IR_AC_COOLIX && self.acState.mode == IR_AC_FAN) {
+			return [NSString stringWithFormat:@"%@ · %@", cat, IRACModeTitle(self.acState.mode)];
+		}
+		return [NSString stringWithFormat:@"%@ · %@ %u°C", cat, IRACModeTitle(self.acState.mode), self.acState.temp_c];
+	}
+	if (brand->preset_count > 1) {
+		const struct ir_preset *preset = ir_preset_for(brand, (unsigned)self.presetIndex);
+		if (preset != NULL) {
+			NSString *lbl = [NSString stringWithUTF8String:preset->label];
+			if (strcmp(brand->id, "cmcc_box") == 0) {
+				return [NSString stringWithFormat:@"%@ · 方案 %@", cat, lbl];
+			}
+			return [NSString stringWithFormat:@"%@ · %@", cat, lbl];
+		}
+	}
+	return cat;
+}
+
 @end
 
-@implementation IRViewController {
-	UISegmentedControl *_deviceControl, *_boxControl;
-	UILabel *_result;
-	NSMutableArray<UIButton *> *_keys;
-	UIImpactFeedbackGenerator *_impact;
-	dispatch_queue_t _queue;
-	int _file;                      /* the queue's */
-	atomic_uint _press;             /* changes whenever a key goes down or up */
+@implementation IRDeviceStore {
+	NSMutableArray<IRSavedDevice *> *_items;
 }
 
-- (UIButton *)key:(enum ir_key)key
++ (instancetype)sharedStore
 {
-	UIButtonConfiguration *look = key == IR_POWER ? [UIButtonConfiguration filledButtonConfiguration] :
-	    [UIButtonConfiguration grayButtonConfiguration];
-	UIButton *button;
+	static IRDeviceStore *store;
+	static dispatch_once_t once;
 
-	if (key_symbols[key] != nil) {
-		look.image = [UIImage systemImageNamed:key_symbols[key]];
-	} else {
-		look.title = key_titles[key];
+	dispatch_once(&once, ^{
+		store = [[IRDeviceStore alloc] init];
+	});
+	return store;
+}
+
+- (instancetype)init
+{
+	self = [super init];
+	if (self != nil) {
+		_items = [NSMutableArray array];
+		[self load];
 	}
-	look.cornerStyle = UIButtonConfigurationCornerStyleLarge;
-	button = [UIButton buttonWithConfiguration:look primaryAction:nil];
-	button.tag = key;
-	[self color:button pressed:NO];
-	button.accessibilityLabel = key_titles[key];
-	[button addTarget:self action:@selector(down:) forControlEvents:UIControlEventTouchDown];
-	/* a finger that slides off the key has let go of it */
-	[button addTarget:self action:@selector(up:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchDragExit |
-	    UIControlEventTouchCancel];
-	[_keys addObject:button];
-	return button;
+	return self;
 }
 
-- (void)color:(UIButton *)button pressed:(BOOL)pressed
+- (NSArray<IRSavedDevice *> *)devices
 {
-	UIButtonConfiguration *look = button.configuration;
-	BOOL power = button.tag == IR_POWER;
+	return [_items copy];
+}
 
-	if (pressed) {
-		look.baseBackgroundColor = power ? [UIColor colorWithRed:0.55 green:0 blue:0 alpha:1] : UIColor.systemBlueColor;
-	} else {
-		look.baseBackgroundColor = power ? UIColor.systemRedColor : UIColor.secondarySystemFillColor;
+- (void)load
+{
+	NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+	id raw = [defaults objectForKey:kSavedDevicesKey];
+
+	[_items removeAllObjects];
+	if ([raw isKindOfClass:[NSArray class]]) {
+		for (id entry in (NSArray *)raw) {
+			if ([entry isKindOfClass:[NSDictionary class]]) {
+				IRSavedDevice *dev = [IRSavedDevice deviceFromDictionary:(NSDictionary *)entry];
+				if (dev != nil) {
+					[_items addObject:dev];
+				}
+			}
+		}
+		return;
 	}
-	look.baseForegroundColor = pressed || power ? UIColor.whiteColor : UIColor.labelColor;
-	button.configuration = look;
+
+	/* First launch: pre-populate Xiaomi TV and China Mobile STB (preserving legacy box index). */
+	const struct ir_brand *tv = ir_brand_by_id("xiaomi_tv");
+	const struct ir_brand *box = ir_brand_by_id("cmcc_box");
+	NSInteger legacyBox = [defaults integerForKey:kLegacyBoxKey];
+	NSUInteger boxIdx = (legacyBox >= 0 && legacyBox < (NSInteger)IR_BOXES) ? (NSUInteger)legacyBox : 0;
+
+	if (tv != NULL) {
+		[_items addObject:[IRSavedDevice deviceWithBrand:tv name:@"小米电视" presetIndex:0]];
+	}
+	if (box != NULL) {
+		[_items addObject:[IRSavedDevice deviceWithBrand:box name:@"移动机顶盒" presetIndex:boxIdx]];
+	}
+	[self save];
 }
 
-- (UIStackView *)stack:(NSArray<UIView *> *)views axis:(UILayoutConstraintAxis)axis
+- (void)save
 {
-	UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:views];
+	NSMutableArray<NSDictionary *> *encoded = [NSMutableArray arrayWithCapacity:_items.count];
 
-	stack.axis = axis;
-	stack.spacing = 8;
-	stack.distribution = UIStackViewDistributionFillEqually;
-	return stack;
+	for (IRSavedDevice *dev in _items) {
+		[encoded addObject:[dev toDictionary]];
+	}
+	[NSUserDefaults.standardUserDefaults setObject:encoded forKey:kSavedDevicesKey];
 }
 
-- (UIStackView *)row:(NSArray<UIView *> *)views
+- (IRSavedDevice *)addDeviceForBrand:(const struct ir_brand *)brand
 {
-	return [self stack:views axis:UILayoutConstraintAxisHorizontal];
+	NSString *base = [NSString stringWithUTF8String:brand->title];
+	NSUInteger count = 0;
+
+	for (IRSavedDevice *existing in _items) {
+		if (strcmp(existing.brandId.UTF8String, brand->id) == 0) {
+			count++;
+		}
+	}
+	NSString *name = count == 0 ? base : [NSString stringWithFormat:@"%@ %lu", base, (unsigned long)(count + 1)];
+	IRSavedDevice *dev = [IRSavedDevice deviceWithBrand:brand name:name presetIndex:0];
+
+	[_items addObject:dev];
+	[self save];
+	return dev;
+}
+
+- (void)removeDeviceAtIndex:(NSUInteger)index
+{
+	if (index < _items.count) {
+		[_items removeObjectAtIndex:index];
+		[self save];
+	}
+}
+
+@end
+
+#pragma mark - Add Device Picker
+
+@protocol IRAddDeviceDelegate <NSObject>
+- (void)addDeviceControllerDidPickBrand:(const struct ir_brand *)brand;
+@end
+
+@interface IRAddDeviceViewController : UITableViewController
+@property (nonatomic, weak) id<IRAddDeviceDelegate> delegate;
+@end
+
+@implementation IRAddDeviceViewController {
+	NSArray<NSArray<NSNumber *> *> *_sections;
+}
+
+- (instancetype)init
+{
+	self = [super initWithStyle:UITableViewStyleInsetGrouped];
+	if (self != nil) {
+		NSMutableArray<NSArray<NSNumber *> *> *groups = [NSMutableArray arrayWithCapacity:IR_CATEGORIES];
+		for (unsigned c = 0; c < IR_CATEGORIES; c++) {
+			NSMutableArray<NSNumber *> *indices = [NSMutableArray array];
+			for (unsigned i = 0; i < IR_BRANDS_COUNT; i++) {
+				if (ir_brands[i].category == (enum ir_category)c) {
+					[indices addObject:@(i)];
+				}
+			}
+			[groups addObject:indices];
+		}
+		_sections = groups;
+	}
+	return self;
 }
 
 - (void)viewDidLoad
 {
-	NSUserDefaults *saved = NSUserDefaults.standardUserDefaults;
-	NSMutableArray *boxes = [NSMutableArray array];
-	UIStackView *volume, *arrows, *channel, *middle, *digits, *all;
-	UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-
 	[super viewDidLoad];
-	self.view.backgroundColor = UIColor.systemBackgroundColor;
-	_keys = [NSMutableArray array];
-	_queue = dispatch_queue_create("com.annibale.irremote.send", DISPATCH_QUEUE_SERIAL);
-	_file = -1;
-	_impact = [UIImpactFeedbackGenerator feedbackGeneratorWithStyle:UIImpactFeedbackStyleMedium forView:self.view];
+	self.title = @"添加设备";
+	self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+	    initWithBarButtonSystemItem:UIBarButtonSystemItemCancel target:self action:@selector(cancel)];
+}
 
-	_deviceControl = [[UISegmentedControl alloc] initWithItems:@[@"小米电视", @"机顶盒"]];
-	_deviceControl.selectedSegmentIndex = [saved integerForKey:kDevice] == 1;
-	for (unsigned i = 1; i <= IR_BOXES; i++) {
-		[boxes addObject:[NSString stringWithFormat:@"%u", i]];
+- (void)cancel
+{
+	[self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(__unused UITableView *)tableView
+{
+	return (NSInteger)_sections.count;
+}
+
+- (NSString *)tableView:(__unused UITableView *)tableView titleForHeaderInSection:(NSInteger)section
+{
+	return [NSString stringWithUTF8String:ir_category_names[section]];
+}
+
+- (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(NSInteger)section
+{
+	return (NSInteger)_sections[(NSUInteger)section].count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"brand"];
+	NSUInteger idx = _sections[(NSUInteger)indexPath.section][(NSUInteger)indexPath.row].unsignedIntegerValue;
+	const struct ir_brand *brand = &ir_brands[idx];
+
+	if (cell == nil) {
+		cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"brand"];
 	}
-	_boxControl = [[UISegmentedControl alloc] initWithItems:boxes];
-	_boxControl.selectedSegmentIndex = MIN(MAX([saved integerForKey:kBox], 0), (NSInteger)IR_BOXES - 1);
-	_boxControl.accessibilityLabel = @"编码方案";
-	for (UISegmentedControl *control in @[_deviceControl, _boxControl]) {
-		[control addTarget:self action:@selector(choose) forControlEvents:UIControlEventValueChanged];
-	}
-
-	volume = [self stack:@[[self key:IR_VOLUME_UP], [self key:IR_VOLUME_DOWN]] axis:UILayoutConstraintAxisVertical];
-	channel = [self stack:@[[self key:IR_CHANNEL_UP], [self key:IR_CHANNEL_DOWN]] axis:UILayoutConstraintAxisVertical];
-	arrows = [self stack:@[
-		[self row:@[[UIView new], [self key:IR_UP], [UIView new]]],
-		[self row:@[[self key:IR_LEFT], [self key:IR_OK], [self key:IR_RIGHT]]],
-		[self row:@[[UIView new], [self key:IR_DOWN], [UIView new]]],
-	] axis:UILayoutConstraintAxisVertical];
-	middle = [self row:@[volume, arrows, channel]];
-	middle.distribution = UIStackViewDistributionFill;
-	middle.spacing = 16;
-	digits = [self stack:@[
-		[self row:@[[self key:IR_1], [self key:IR_2], [self key:IR_3]]],
-		[self row:@[[self key:IR_4], [self key:IR_5], [self key:IR_6]]],
-		[self row:@[[self key:IR_7], [self key:IR_8], [self key:IR_9]]],
-		[self row:@[[UIView new], [self key:IR_0], [UIView new]]],
-	] axis:UILayoutConstraintAxisVertical];
-
-	_result = [[UILabel alloc] init];
-	_result.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-	_result.textColor = UIColor.secondaryLabelColor;
-	_result.textAlignment = NSTextAlignmentCenter;
-	_result.numberOfLines = 2;
-	_result.text = @" ";
-
-	UIStackView *top = [self row:@[[self key:IR_POWER], [self key:IR_SOURCE], [self key:IR_MUTE]]];
-	UIStackView *bottom = [self row:@[[self key:IR_BACK], [self key:IR_HOME], [self key:IR_MENU], [self key:IR_SETTINGS]]];
-	all = [[UIStackView alloc] initWithArrangedSubviews:@[_deviceControl, _boxControl, top, middle, bottom, digits, _result]];
-	all.axis = UILayoutConstraintAxisVertical;
-	all.spacing = 16;
-	all.translatesAutoresizingMaskIntoConstraints = NO;
-	[self.view addSubview:all];
-	[NSLayoutConstraint activateConstraints:@[
-		[all.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
-		[all.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
-		[all.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
-		[top.heightAnchor constraintEqualToConstant:52],
-		[middle.heightAnchor constraintEqualToConstant:192],
-		[bottom.heightAnchor constraintEqualToConstant:52],
-		[digits.heightAnchor constraintEqualToConstant:208],
-		[volume.widthAnchor constraintEqualToConstant:60],
-		[channel.widthAnchor constraintEqualToConstant:60],
-	]];
-	[self choose];
+	UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
+	cfg.text = [NSString stringWithUTF8String:brand->title];
+	cfg.secondaryText = [NSString stringWithUTF8String:brand->subtitle];
+	cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+	cfg.image = [UIImage systemImageNamed:IRCategorySymbolName(brand->category)];
+	cfg.imageProperties.tintColor = UIColor.systemBlueColor;
+	cell.contentConfiguration = cfg;
+	cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+	return cell;
 }
 
-- (void)viewDidAppear:(BOOL)animated
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
-	[super viewDidAppear:animated];
-	[_impact prepare];
-}
+	NSUInteger idx = _sections[(NSUInteger)indexPath.section][(NSUInteger)indexPath.row].unsignedIntegerValue;
+	const struct ir_brand *brand = &ir_brands[idx];
 
-- (void)choose
-{
-	BOOL box = _deviceControl.selectedSegmentIndex == 1;
-	const uint16_t *codes = box ? ir_boxes[_boxControl.selectedSegmentIndex].codes : ir_tv_codes;
-
-	[NSUserDefaults.standardUserDefaults setInteger:_deviceControl.selectedSegmentIndex forKey:kDevice];
-	[NSUserDefaults.standardUserDefaults setInteger:_boxControl.selectedSegmentIndex forKey:kBox];
-	_boxControl.hidden = !box;
-	for (UIButton *key in _keys) {
-		key.enabled = codes[key.tag] != 0;
-	}
-}
-
-- (void)down:(UIButton *)button
-{
-	enum ir_key key = (enum ir_key)button.tag;
-	int box = _deviceControl.selectedSegmentIndex == 1 ? (int)_boxControl.selectedSegmentIndex : -1;
-	unsigned press = atomic_fetch_add(&_press, 1) + 1;
-
-	dispatch_async(_queue, ^{
-		[self send:key box:box press:press];
-	});
-	[_impact impactOccurred];
-	[_impact prepare];
-	/* at once: a short tap is over in 50 ms */
-	[button.layer removeAllAnimations];
-	[self color:button pressed:YES];
-	button.transform = CGAffineTransformMakeScale(0.88, 0.88);
-}
-
-- (void)up:(UIButton *)button
-{
-	atomic_fetch_add(&_press, 1);
-	[UIView transitionWithView:button duration:0.3 options:UIViewAnimationOptionTransitionCrossDissolve |
-	    UIViewAnimationOptionAllowUserInteraction animations:^{
-		[self color:button pressed:NO];
-	} completion:nil];
-	[UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.45 initialSpringVelocity:0
-	    options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState animations:^{
-		button.transform = CGAffineTransformIdentity;
-	} completion:nil];
-}
-
-/* On the queue: the key once, and on for as long as it is held. */
-- (void)send:(enum ir_key)key box:(int)box press:(unsigned)press
-{
-	struct annibale_ir_frame frame;
-	NSString *result;
-	BOOL held = NO;
-
-	if (_file < 0) {
-		_file = open(ANNIBALE_IR_DEVICE, O_RDWR | O_CLOEXEC);
-	}
-	do {
-		if (box < 0) {
-			ir_tv_frame(&frame, key);
-		} else {
-			ir_box_frame(&frame, (unsigned)box, key, held);
-		}
-		if (_file < 0) {
-			result = @"此系统没有红外发射设备";
-			break;
-		}
-		if (ioctl(_file, ANNIBALE_IR_SEND, &frame) != 0) {
-			struct annibale_ir_status status = { 0 };
-			int error = errno;
-
-			(void)ioctl(_file, ANNIBALE_IR_STATUS, &status);
-			result = [NSString stringWithFormat:@"%@ 发送失败：%s（%u）", key_titles[key], strerror(error), status.step];
-			break;
-		}
-		result = [key_titles[key] stringByAppendingString:@" 已发送"];
-		held = YES;
-	} while (ir_key_repeats(key) && atomic_load(&_press) == press);
-	dispatch_async(dispatch_get_main_queue(), ^{
-		self->_result.text = result;
-	});
+	[tableView deselectRowAtIndexPath:indexPath animated:YES];
+	[self dismissViewControllerAnimated:YES completion:^{
+		[self.delegate addDeviceControllerDidPickBrand:brand];
+	}];
 }
 
 @end
+
+#pragma mark - Home Screen (My Devices)
+
+@interface IRHomeViewController : UITableViewController <IRAddDeviceDelegate>
+@end
+
+@implementation IRHomeViewController
+
+- (instancetype)init
+{
+	return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad
+{
+	[super viewDidLoad];
+	self.title = @"遥控器";
+	self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeAutomatic;
+	self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+	    initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(openPicker)];
+	[self updateEmptyState];
+}
+
+- (void)viewWillAppear:(BOOL)animated
+{
+	[super viewWillAppear:animated];
+	[self.tableView reloadData];
+	[self updateEmptyState];
+}
+
+- (void)updateEmptyState
+{
+	if ([IRDeviceStore sharedStore].devices.count == 0) {
+		UILabel *empty = [[UILabel alloc] init];
+		empty.text = @"暂无设备\n点击右上角 + 添加遥控器";
+		empty.textColor = UIColor.secondaryLabelColor;
+		empty.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+		empty.textAlignment = NSTextAlignmentCenter;
+		empty.numberOfLines = 0;
+		self.tableView.backgroundView = empty;
+	} else {
+		self.tableView.backgroundView = nil;
+	}
+}
+
+- (void)openPicker
+{
+	IRAddDeviceViewController *picker = [[IRAddDeviceViewController alloc] init];
+	UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
+
+	picker.delegate = self;
+	[self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)addDeviceControllerDidPickBrand:(const struct ir_brand *)brand
+{
+	IRSavedDevice *dev = [[IRDeviceStore sharedStore] addDeviceForBrand:brand];
+
+	[self.tableView reloadData];
+	[self updateEmptyState];
+	[self.navigationController pushViewController:[[IRRemoteViewController alloc] initWithDevice:dev] animated:YES];
+}
+
+- (NSInteger)tableView:(__unused UITableView *)tableView numberOfRowsInSection:(__unused NSInteger)section
+{
+	return (NSInteger)[IRDeviceStore sharedStore].devices.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"device"];
+	IRSavedDevice *dev = [IRDeviceStore sharedStore].devices[(NSUInteger)indexPath.row];
+	const struct ir_brand *brand = [dev brand];
+
+	if (cell == nil) {
+		cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"device"];
+	}
+	UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
+	cfg.text = dev.name;
+	cfg.secondaryText = [dev statusSubtitle];
+	cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
+	if (brand != NULL) {
+		cfg.image = [UIImage systemImageNamed:IRCategorySymbolName(brand->category)];
+		cfg.imageProperties.tintColor = UIColor.systemBlueColor;
+	}
+	cell.contentConfiguration = cfg;
+	cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+	return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	IRSavedDevice *dev = [IRDeviceStore sharedStore].devices[(NSUInteger)indexPath.row];
+
+	[tableView deselectRowAtIndexPath:indexPath animated:YES];
+	[self.navigationController pushViewController:[[IRRemoteViewController alloc] initWithDevice:dev] animated:YES];
+}
+
+- (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle
+    forRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	if (editingStyle == UITableViewCellEditingStyleDelete) {
+		[[IRDeviceStore sharedStore] removeDeviceAtIndex:(NSUInteger)indexPath.row];
+		[tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+		[self updateEmptyState];
+	}
+}
+
+@end
+
+#pragma mark - Scene & App Delegates
 
 @interface IRSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
@@ -261,8 +443,12 @@ static NSString *const key_symbols[IR_KEYS] = {
 - (void)scene:(UIScene *)scene willConnectToSession:(__unused UISceneSession *)session
     options:(__unused UISceneConnectionOptions *)options
 {
+	UINavigationController *nav = [[UINavigationController alloc]
+	    initWithRootViewController:[[IRHomeViewController alloc] init]];
+
+	nav.navigationBar.prefersLargeTitles = YES;
 	self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
-	self.window.rootViewController = [[IRViewController alloc] init];
+	self.window.rootViewController = nav;
 	[self.window makeKeyAndVisible];
 }
 

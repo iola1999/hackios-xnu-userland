@@ -105,7 +105,7 @@ TARGETS = [
     {
         "name": "annibale_remote",
         "type": "exe",
-        "sources": ["src/apps/ir_app.m"],
+        "sources": ["src/apps/ir_app.m", "src/apps/ir_remote_vc.m"],
         "flags": ["-O1", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-framework", "UIKit", "-framework", "CoreGraphics"],
         "entitlements": "src/apps/ir_app.entitlements",
     },
