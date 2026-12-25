@@ -102,6 +102,7 @@ TARGETS = [
         "entitlements": "src/apps/gps_app.entitlements",
     },
     {"name": "irtool", "type": "exe", "sources": ["src/apps/irtool.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
+    {"name": "nfctool", "type": "exe", "sources": ["src/apps/nfctool.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
     {
         "name": "annibale_remote",
         "type": "exe",
