@@ -217,7 +217,7 @@ for d in $EXTRA_SHARE; do
 done
 
 if [ -d $IOS/rootfs/usr/lib ]; then
-	for t in hello_dyn bbfw_extract svc_test svcprobe surf_test drawable_test anntouch annsh gnsslog irtool nfctool annsig framewatch lsprobe mg_test \
+	for t in hello_dyn bbfw_extract svc_test svcprobe surf_test drawable_test anntouch annsh gnsslog irtool nfctool fptool annsig framewatch lsprobe mg_test \
 		cpu_test cow_test cg_test metal_dev metal_stubdev metal_drv_test ubo_test metal_caps metal_props orientd \
 		shm_test apfs_mmap_test dpw_test fhw_test vol_ls snap_test font_test metal_test net_test store_test \
 		battery_test keychain_test attn_test wifipw_test a80211_test sound_test torch_test camera_test camera_avtest \
@@ -360,7 +360,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	for l in libannibale.dylib libannibale-sb26.dylib libannibale-sbmetal-experiment.dylib \
 		libannibale-media.dylib libannibale-vt.dylib libannibale-store.dylib \
 		libannibale-fairplay.dylib libannibale-app.dylib libannibale-tweaks.dylib \
-		libannibalemetal.dylib libannibale-bb.dylib; do
+		libannibalemetal.dylib libannibale-bb.dylib libBKDM1.dylib; do
 		[ -f obj/$l ] && cp obj/$l root/lib/
 	done
 
@@ -700,6 +700,7 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
 
 	mkdir -p sysroot/System/Library/Extensions
 	ln -sf /annibale/lib/AnnibaleMetal.bundle sysroot/System/Library/Extensions/AnnibaleMetal.bundle
+	[ -f root/lib/libBKDM1.dylib ] && ln -sf /annibale/lib/libBKDM1.dylib sysroot/usr/lib/libBKDM1.dylib
 
 	mkdir -p sysroot/System/Cryptexes
 	rm -rf sysroot/System/Cryptexes/OS sysroot/System/Cryptexes/App

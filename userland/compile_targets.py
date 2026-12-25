@@ -103,6 +103,7 @@ TARGETS = [
     },
     {"name": "irtool", "type": "exe", "sources": ["src/apps/irtool.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
     {"name": "nfctool", "type": "exe", "sources": ["src/apps/nfctool.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
+    {"name": "fptool", "type": "exe", "sources": ["src/apps/fptool.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
     {
         "name": "annibale_remote",
         "type": "exe",
@@ -305,6 +306,18 @@ TARGETS = [
         "install_name": "/annibale/lib/libannibale-fairplay.dylib",
         "sources": ["src/inject/inject_fairplay.c"],
         "flags": ["-O2", "-framework", "CoreFoundation", "-framework", "IOKit", "-framework", "Security", "-lMobileGestalt"],
+    },
+    {
+        "name": "libBKDM1.dylib",
+        "type": "dylib",
+        "install_name": "/usr/lib/libBKDM1.dylib",
+        "sources": ["src/services/bkdm1_mesa.m"],
+        "flags": [
+            "-Os", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+            "-Fsrc/services/stubs",
+            "-framework", "Foundation", "-framework", "IOKit",
+            "-framework", "BiometricSupport", "-framework", "BiometricKit",
+        ],
     },
     {
         "name": "AnnibaleAudio",

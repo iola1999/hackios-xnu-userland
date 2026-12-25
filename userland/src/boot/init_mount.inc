@@ -499,6 +499,11 @@ restore_var(void)
 	chmod("/private/var/db/annibale-aircache", 0777);
 	mkdir("/private/var/db/annibale-ir3cache", 0777);
 	chmod("/private/var/db/annibale-ir3cache", 0777);
+	mkdir("/private/var/annibale", 0755);
+	chown("/private/var/annibale", 0, 0);
+	mkdir("/private/var/annibale/fingerprint", 0700);
+	chmod("/private/var/annibale/fingerprint", 0700);
+	chown("/private/var/annibale/fingerprint", 0, 0);
 	mkdir("/private/var/preferences", 0755);
 	mkdir("/private/var/root", 0750);
 	mkdir("/private/var/root/Library", 0750);
@@ -668,6 +673,8 @@ flash_root(const char *dev)
 		  "our audio HAL bundle in /System/Library/Audio/Plug-Ins/HAL" },
 		{ "/lib/AnnibaleMetal.bundle", "/flash/System/Library/Extensions/AnnibaleMetal.bundle",
 		  "our Metal driver bundle in /System/Library/Extensions" },
+		{ "/lib/libBKDM1.dylib", "/flash/usr/lib/libBKDM1.dylib",
+		  "our Touch ID BKDM plugin at /usr/lib/libBKDM1.dylib" },
 	};
 	for (unsigned i = 0; i < sizeof(bundles) / sizeof(bundles[0]); i++) {
 		if (stat(in_image(bundles[i].from), &fw_st) == 0) {
