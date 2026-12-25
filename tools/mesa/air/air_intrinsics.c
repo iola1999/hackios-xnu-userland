@@ -833,8 +833,17 @@ atomic_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n
       return v && air_store_ptr(c, p, v, 0);
    }
 
+   /* `atomic_float` spells its fetch-and-add `add.f32`; air_entry.inc makes a compare-exchange
+    * loop of it. An exchange moves the bits and is right for either type. The other operations
+    * on a float's bits would be a wrong number rather than an error.
+    */
+   bool is_float = n->part[n->num - 1][0] == 'f';
+   if (is_float && strcmp(op, "add") && strcmp(op, "xchg"))
+      return air_error(c, "intrinsic: air.atomic.%s.%s on %s; only add and xchg are "
+                          "translated for floats", where, op, n->part[n->num - 1]);
+
    nir_atomic_op aop;
-   if (!strcmp(op, "add")) aop = nir_atomic_op_iadd;
+   if (!strcmp(op, "add")) aop = is_float ? nir_atomic_op_fadd : nir_atomic_op_iadd;
    else if (!strcmp(op, "min")) aop = is_signed ? nir_atomic_op_imin : nir_atomic_op_umin;
    else if (!strcmp(op, "max")) aop = is_signed ? nir_atomic_op_imax : nir_atomic_op_umax;
    else if (!strcmp(op, "and")) aop = nir_atomic_op_iand;

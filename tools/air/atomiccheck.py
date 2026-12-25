@@ -182,6 +182,40 @@ define void @local_atomics(ptr addrspace(1) %0, ptr addrspace(1) %1, i32 %2) loc
 """
 
 
+# `atomic_float`: every thread adds its index + 0.5 to one device word and to one threadgroup word.
+# All partial sums are exact in a float, so both totals are 128 whatever the order. Each thread keeps
+# the old value it was given: that plus its own share is the old value of the next thread or the total.
+FLOAT_KERNEL = (LOCAL_KERNEL.split("@tg = ")[0].replace("local_atomics", "float_atomics") + r"""
+@tg = internal addrspace(3) global float undef
+
+declare float @air.atomic.global.add.f32(ptr addrspace(1), float, i32, i32, i1) local_unnamed_addr
+declare float @air.atomic.local.add.f32(ptr addrspace(3), float, i32, i32, i1) local_unnamed_addr
+declare void @air.wg.barrier(i32, i32) local_unnamed_addr
+
+define void @float_atomics(ptr addrspace(1) %0, ptr addrspace(1) %1, i32 %2) local_unnamed_addr {
+  store float 0.0, ptr addrspace(3) @tg, align 4
+  call void @air.wg.barrier(i32 2, i32 1)
+  %idx = uitofp i32 %2 to float
+  %share = fadd float %idx, 5.0e-01
+  %old = call float @air.atomic.global.add.f32(ptr addrspace(1) %0, float %share, i32 0, i32 2, i1 true)
+  %unused = call float @air.atomic.local.add.f32(ptr addrspace(3) @tg, float %share, i32 0, i32 1, i1 true)
+  call void @air.wg.barrier(i32 2, i32 1)
+  %sum = load float, ptr addrspace(3) @tg, align 4
+  %first = icmp eq i32 %2, 0
+  br i1 %first, label %one, label %all
+one:
+  %p1 = getelementptr inbounds float, ptr addrspace(1) %0, i64 1
+  store float %sum, ptr addrspace(1) %p1, align 4
+  br label %all
+all:
+  %w = zext i32 %2 to i64
+  %q = getelementptr inbounds float, ptr addrspace(1) %1, i64 %w
+  store float %old, ptr addrspace(1) %q, align 4
+  ret void
+}
+""" + LOCAL_KERNEL[LOCAL_KERNEL.index("\n!llvm.module.flags"):].replace("local_atomics", "float_atomics"))
+
+
 def initial_bytes():
     """What both buffers start as. Every word is chosen, none is left to the
     harness's pattern, so a slot nothing wrote reads as something invalid
@@ -261,6 +295,23 @@ def check_local(d):
     return bad
 
 
+def check_float(d):
+    """The floating-point fetch-and-add. Returns a list of complaints."""
+    bufs, screen, out = run_kernel(d, "float", FLOAT_KERNEL, b"\0" * 64)
+    if bufs is None or 0 not in bufs or 1 not in bufs:
+        tail = "\n      ".join((out or "").strip().splitlines()[-5:])
+        return ["the atomic_float kernel did not read both buffers back:\n      " + tail]
+    as_float = lambda word: struct.unpack("<f", struct.pack("<I", word))[0]
+    total = sum(i + 0.5 for i in range(THREADS))
+    bad = ["atomic_float sum in %s memory is %g, want %g" % (where, got, total)
+           for where, got in (("device", as_float(bufs[0][0])), ("threadgroup", as_float(bufs[0][1])))
+           if got != total]
+    olds = [as_float(w) for w in bufs[1][:THREADS]]
+    if sorted(olds + [total]) != sorted([0.0] + [old + i + 0.5 for i, old in enumerate(olds)]):
+        bad.append("the old values atomic_float returned do not follow one another: %s" % olds)
+    return bad
+
+
 def main(argv):
     keep = None
     if len(argv) >= 2 and argv[0] == "--keep":
@@ -325,7 +376,7 @@ def main(argv):
                 bad.append("no thread was given %d: that increment went missing" % o)
 
     local_bad = check_local(d)
-    bad += local_bad
+    bad += local_bad + check_float(d)
 
     for line in bad:
         print("WRONG   " + line)
@@ -336,6 +387,7 @@ def main(argv):
     print("atomiccheck: the eight atomic operations the corpus uses agree, on %s" % screen)
     print("atomiccheck: five on device memory, three on threadgroup memory across two")
     print("atomiccheck: barriers, every thread seeing all sixteen contributions")
+    print("atomiccheck: atomic_float's fetch-and-add agrees too, in both kinds of memory")
     print("atomiccheck: %d threads each incremented once and were given a distinct"
           % THREADS)
     print("atomiccheck: predecessor count, 0 to %d, so no update was lost" % (THREADS - 1))

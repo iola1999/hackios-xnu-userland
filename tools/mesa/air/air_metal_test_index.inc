@@ -50,9 +50,11 @@ index_draw(struct rwa_render *render, struct rwa_draw *draw,
    char why[WHY] = "";
    const unsigned origin[3] = { 0, 0, 0 };
    const unsigned extent[3] = { TEX, TEX, 1 };
-   static const float black[4] = { 0, 0, 0, 0 };
+   static const float black[8][4];
 
-   draw->clear_color = black;
+   /* Every attachment, by its bit: the picture is read from the last one. */
+   draw->clear_color = black[0];
+   draw->discard |= ((1u << color_count) - 1) << 8;
    memset(out, 0, sizeof(*out));
    if (rwa_render_draw(render, draw, why, sizeof(why)) != 0) {
       printf("air_metal_test: %s: rwa_render_draw: %s\n", what, why);

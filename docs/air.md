@@ -438,6 +438,10 @@ of counted. The numbers above are from suites where 11 of each conversion's 22 i
   however the lowering is written. That needs the phone. Two things are settled without running
   anything: every atomic in the corpus asks for `memory_order_relaxed`, and a stronger order is
   now refused by name instead of ignored, which is what the lowering used to do.
+- **`atomic_float`'s fetch-and-add is a compare-exchange loop** (Mesa's `nir_lower_atomics`, run at the
+  end of the frontend), as ir3 has no floating-point atomics. iOS's camera needs it whatever family
+  the device reports: `MIWB::makeIlluminantMap`, without which no photograph is made. `atomiccheck.py`
+  has a kernel for it. Of the other operations only the exchange is translated for floats.
 - **All 119 declarations are now accounted for**, which is new as of tonight and is a weaker
   claim than "all checked" — the distinction matters and an earlier draft of this paragraph, and
   the commit message of `bbf6c3c`, ran the two together:
@@ -1509,10 +1513,11 @@ The format mapping itself is one rule and four special cases, so there is no tab
 channel count, `…Normalized` becomes `_SNORM`/`_UNORM` instead, `Half` becomes `R16…_FLOAT` and
 `Float` `R32…_FLOAT`; then `UChar4Normalized_BGRA` is `B8G8R8A8_UNORM`,
 `Int1010102Normalized`/`UInt1010102Normalized` are `R10G10B10A2_SNORM`/`_UNORM`, `FloatRG11B10` is
-`R11G11B10_FLOAT` and `FloatRGB9E5` is `R9G9B9E5_FLOAT`. Gallium's `_USCALED`/`_SSCALED` — an
-integer in memory widened to a float in the register without normalising — has no Metal
-counterpart at all and is never needed: Metal's plain integer formats feed an integer member,
-which is what the frontend's `base_type` is there to check.
+`R11G11B10_FLOAT` and `FloatRGB9E5` is `R9G9B9E5_FLOAT`. A plain 8- or 16-bit integer format may
+also feed a `float` or `half` member, which reads the integer's numeric value; that is Gallium's
+`_USCALED`/`_SSCALED`, the same fetch format with `VFD_DECODE_INSTR._float` set. Apple's driver
+refuses a 32-bit integer for a float member and an integer of the other sign for an integer one,
+and so does the check against the frontend's `base_type` here.
 
 **What freedreno cannot honour**, read out of `fd6_format_table.c` (whose `V__`/`VT_`/`VTC` macros
 say whether a `pipe_format` has a vertex entry at all) and out of the register definitions:

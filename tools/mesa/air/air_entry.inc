@@ -52,6 +52,12 @@ reads_threadgroup(nir_shader *nir)
    return false;
 }
 
+static bool
+atomic_is_native(const nir_instr *instr, const void *data)
+{
+   return nir_atomic_op_type(nir_intrinsic_atomic_op(nir_instr_as_intrinsic(instr))) != nir_type_float;
+}
+
 static void
 mark_unused_direct_resources(nir_shader *nir, struct air_shader_info *info)
 {
@@ -622,6 +628,8 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
       NIR_PASS(_, c.nir, nir_opt_constant_folding);
       NIR_PASS(_, c.nir, nir_opt_dce);
    }
+   /* ir3 has no floating-point atomics (and turnip offers none): it lowers only 64-bit ones itself. */
+   NIR_PASS(_, c.nir, nir_lower_atomics, atomic_is_native);
    mark_unused_direct_resources(c.nir, c.info);
    nir_index_ssa_defs(nir_shader_get_entrypoint(c.nir));
    c.info->group_free = stage == MESA_SHADER_COMPUTE && !c.shared_size &&

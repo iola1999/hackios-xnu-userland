@@ -151,6 +151,11 @@ attrib_fill(unsigned char *mem, size_t size, const struct attrib_layout *l)
 				       attrib_pos[i][3] };
 
 			memcpy(e + l->pos.offset, v, sizeof(v));
+		} else if (l->pos.format == MTLVertexFormatShort4) {
+			int16_t v[4] = { (int16_t)attrib_pos[i][0], (int16_t)attrib_pos[i][1],
+					 (int16_t)attrib_pos[i][2], (int16_t)attrib_pos[i][3] };
+
+			memcpy(e + l->pos.offset, v, sizeof(v));
 		} else {
 			int16_t v[4] = { attrib_snorm16(attrib_pos[i][0]),
 					 attrib_snorm16(attrib_pos[i][1]),
@@ -166,6 +171,11 @@ attrib_fill(unsigned char *mem, size_t size, const struct attrib_layout *l)
 		} else if (l->uv.format == MTLVertexFormatUChar4Normalized_BGRA) {
 			unsigned char v[4] = { 0, attrib_unorm8(attrib_uv[i][1]),
 					       attrib_unorm8(attrib_uv[i][0]), 255 };
+
+			memcpy(e + l->uv.offset, v, sizeof(v));
+		} else if (l->uv.format == MTLVertexFormatUChar4) {
+			unsigned char v[4] = { (unsigned char)attrib_uv[i][0],
+					       (unsigned char)attrib_uv[i][1], 0, 1 };
 
 			memcpy(e + l->uv.offset, v, sizeof(v));
 		} else {
@@ -736,6 +746,43 @@ attrib_path(id<MTLDevice> dev, const char *fragment_lib)
 	} else {
 		ok = false;
 	}
+
+	/* 3b. Plain integers feeding float members: the VFD's own integer-to-float conversion,
+	 *     which only the hardware can answer. Every corner and coordinate is -1, 0 or 1, so
+	 *     the picture is step 2's to the bit or the bytes were not widened to their value. */
+	struct attrib_layout integer = narrow;
+
+	integer.what = "3b. Short4 position and UChar4 coordinate, not normalised";
+	integer.pos.format = MTLVertexFormatShort4;
+	integer.uv.format = MTLVertexFormatUChar4;
+	id<MTLBuffer> integer_stream = [dev newBufferWithLength:ATTR_N * integer.stride options:0];
+
+	vd = attrib_descriptor(&integer, MTLVertexStepFunctionPerVertex, 1, -1);
+	id<MTLRenderPipelineState> integer_ps = attrib_pipeline(dev, vertex, fragment, vd,
+								integer.what, false);
+	[vd release];
+	if (integer_ps != nil && integer_stream != nil) {
+		unsigned g_integer[16][4];
+
+		attrib_fill([integer_stream contents], [integer_stream length], &integer);
+		b.stream[ATTR_STREAM] = integer_stream;
+		if (attrib_draw(&b, integer_ps, 1, nil, 0, 0, g_integer, integer.what)) {
+			unsigned d = index_diff(g_narrow, g_integer);
+
+			attrib_judge(g_integer, &v);
+			attrib_print(integer.what, g_integer, &v);
+			printf("drvtest: attrib:   %u of 64 words differ from step 2: %s\n", d,
+			       d ? "the integers were not widened to their own value"
+				 : "8- and 16-bit integers reach a float member as their own value");
+			ok = ok && d == 0;
+		} else {
+			ok = false;
+		}
+	} else {
+		ok = false;
+	}
+	[integer_ps release];
+	[integer_stream release];
 
 	/* 4. The stride, with a picture nothing else here produces: the narrow layout read at
 	 *    32 bytes instead of 16 over a buffer of eight elements, so the fetch walks

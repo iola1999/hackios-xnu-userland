@@ -326,6 +326,24 @@ load_tuning(struct isp *isp, uint32_t sensor)
 	}
 }
 
+/* By the region the user has set, as in "zh_CN" or "en_US@calendar=gregorian"; without one, that of no region. */
+static uint32_t
+mains_hz(void)
+{
+	CFPropertyListRef locale = CFPreferencesCopyAppValue(CFSTR("AppleLocale"), kCFPreferencesAnyApplication);
+	char name[64] = "", *region;
+
+	if (locale != NULL) {
+		if (CFGetTypeID(locale) == CFStringGetTypeID()) {
+			(void)CFStringGetCString(locale, name, sizeof(name), kCFStringEncodingASCII);
+		}
+		CFRelease(locale);
+	}
+	name[strcspn(name, "@")] = 0;
+	region = strrchr(name, '_');
+	return isp_mains_hz(region != NULL ? region + 1 : NULL);
+}
+
 struct flash_meter {
 	unsigned frames;
 	uint32_t lines, gain;
@@ -429,6 +447,8 @@ worker(void *context)
 		say("worker: realtime policy failed (%d)", (int)rt_kr);
 	}
 	isp_init(&isp);
+	isp.mains_hz = mains_hz();
+	say("stream: exposures of whole flashes of lamps on %u Hz mains", isp.mains_hz);
 	/*
 	 * The rigging's orientation switches, once a stream start (camera_device_orient.inc): the front
 	 * camera's frames turned half round in the pixel domain as they used to be, against the

@@ -43,6 +43,7 @@ isp_init(struct isp *isp)
 	isp->wb[0] = isp->wb[1] = isp->wb[2] = 1;
 	isp->digital = 1;
 	isp->bias = 1;
+	isp->mains_hz = 50;
 	isp->zoom = 1;
 	for (int i = 0; i < 3; i++) {
 		isp->ccm[i][i] = 1;
@@ -237,6 +238,57 @@ isp_measure(const struct isp *isp, const struct annibale_camera_frame *f, const 
 }
 
 /*
+ * Where the mains are 60 Hz, by the region's ISO 3166 code: Wikipedia, "Mains electricity by country",
+ * read on 2026-12-25. Everywhere else 50 Hz, as in China, where this phone is sold; Japan has both.
+ */
+uint32_t
+isp_mains_hz(const char *region)
+{
+	static const char sixty[] = "AG AI AS BL BM BR BS BZ CA CO CR CU DO EC FM GT GU HN HT KN KP KR KY MF MH MS MX NI PA PE PH "
+	    "PR PW SA SR SV SX TC TT TW US VE VG VI ";
+
+	for (const char *p = sixty; region != NULL && strlen(region) == 2 && *p != 0; p += 3) {
+		if (p[0] == region[0] && p[1] == region[1]) {
+			return 60;
+		}
+	}
+	return 50;
+}
+
+/*
+ * A lamp on the mains flashes twice a period. The rows of a frame are exposed one after another, so
+ * unless each sees whole flashes (of FLASH lines) the picture has dark stripes. The longest exposure
+ * of whole flashes within LINES; LINES itself when it is shorter than one flash. An exposure up to 1 %
+ * short of whole flashes counts as whole: at 60 Hz the frame's whole length is 0.5 % short of four.
+ */
+static uint32_t
+whole_flashes(double flash, uint32_t lines)
+{
+	double count = floor(lines * 1.01 / flash);
+	uint32_t whole = (uint32_t)(count * flash + 0.5);
+
+	return count < 1 || whole > lines ? lines : whole;
+}
+
+/*
+ * The exposure that is to follow NOW, of whole flashes within LINES. Where one more flash only just
+ * fits, it stays as it is until WANT, the exposure without that limit, is 10 % past it: the light
+ * wavering there would otherwise change the noise and the blur back and forth.
+ */
+static uint32_t
+steady_lines(double flash, uint32_t now, uint32_t lines, double want)
+{
+	uint32_t whole = whole_flashes(flash, lines);
+
+	if (whole > now && now * 1.01 >= flash && whole_flashes(flash, now) == now) {
+		uint32_t past = whole_flashes(flash, want / 1.1 < lines ? (uint32_t)(want / 1.1) : lines);
+
+		return past > now ? past : now;
+	}
+	return whole;
+}
+
+/*
  * The picture's middle grey (the key: green's log average, lens-shaded) towards 18 % of white (times
  * the exposure bias asked for), unless
  * that would put 1 % of the picture into white (then down to half of it, the tone curve's drc making
@@ -244,7 +296,8 @@ isp_measure(const struct isp *isp, const struct annibale_camera_frame *f, const 
  * sRGB, as the gamma here does. The log average: the scene in stops as exposure counts them, so that a
  * lamp or a window in it does not darken the rest as it would a mean's. The exposure, longest first:
  * the frame's lines at the shortest frame, then gain to 16x, then frames up to max_frame_lines, then
- * gain to the most; beyond that, digital gain (up to 4x).
+ * gain to the most; beyond that, digital gain (up to 4x). Lines given up for whole flashes of the
+ * lamps are made up for by gain.
  */
 bool
 isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_stats *s, struct annibale_camera_command *c)
@@ -258,7 +311,7 @@ isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_
 	double bright = s->bright * isp->digital;
 	uint32_t fast = f->frame_lines_min - f->margin, longest = isp->max_frame_lines ? isp->max_frame_lines : 2 * f->frame_lines_min;
 	uint32_t lines, gain, frame_lines = 0;
-	double digital = 1, drc;
+	double digital = 1, drc, flash = 1e9 / (2.0 * isp->mains_hz) / f->line_ns;
 
 	/*
 	 * As Qualcomm's ADRC does, on this frame's picture: where the highlights keep the exposure short of
@@ -282,30 +335,27 @@ isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_
 		ratio = 0.9 * white / bright > target / mean * 0.5 ? 0.9 * white / bright : target / mean * 0.5;
 	}
 	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
-	if (ratio > 0.94 && ratio < 1.06) {
+	if (ratio > 0.94 && ratio < 1.06 && whole_flashes(flash, f->exposure_lines) == f->exposure_lines) {
 		return false;
 	}
 	double damp = (ratio < 0.5 || ratio > 2.0) ? 0.85 : 0.7;
 	want = now * pow(ratio, damp);
-	if (want <= fast) {
-		lines = want < 4 ? 4 : (uint32_t)want;
-		gain = f->gain_unity;
-	} else if (want <= (double)fast * 16) {
-		lines = fast;
-		gain = (uint32_t)(want / fast * f->gain_unity);
+	if (want <= (double)fast * 16) {
+		lines = steady_lines(flash, f->exposure_lines, want < 4 ? 4 : want < fast ? (uint32_t)want : fast, want);
 	} else {
 		lines = (uint32_t)(want / 16);
 		lines = lines > longest - f->margin ? longest - f->margin : lines < fast ? fast : lines;
-		frame_lines = lines + f->margin;
-		double g = want / lines;
-
-		if (g > (double)f->gain_max / f->gain_unity) {
-			digital = g / ((double)f->gain_max / f->gain_unity);
-			digital = digital > 4 ? 4 : digital;
-			g = (double)f->gain_max / f->gain_unity;
-		}
-		gain = (uint32_t)(g * f->gain_unity);
+		lines = steady_lines(flash, f->exposure_lines, lines, want / 16);
 	}
+	if (lines > fast) {
+		frame_lines = lines + f->margin;
+	}
+	double g = want / lines, most = (double)f->gain_max / f->gain_unity;
+	if (g > most) {
+		digital = g / most > 4 ? 4 : g / most;
+		g = most;
+	}
+	gain = g < 1 ? f->gain_unity : (uint32_t)(g * f->gain_unity);
 	isp->digital = (float)digital;
 	isp->asked_lines = lines;
 	isp->asked_gain = gain;

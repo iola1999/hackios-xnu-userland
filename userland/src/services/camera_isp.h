@@ -74,6 +74,7 @@ struct isp {
 	float           wb[3];          /* the white balance's gains, green 1 */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
 	float           bias;           /* AE's target times this: the exposure bias asked for (2^EV) */
+	uint32_t        mains_hz;       /* the lamps' mains, 50 or 60 (isp_mains_hz()) */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
 	bool            turned;         /* the picture turned half round: the test rigging's fallback (camera_device_orient.inc); normally
 	                                 * false -- the frames go out in the sensor's own orientation, righting them is the
@@ -107,6 +108,7 @@ isp_ae_pending(const struct isp *isp, const struct annibale_camera_frame *f)
 	return isp->ae_wait > 0 && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain);
 }
 
+uint32_t isp_mains_hz(const char *region);
 /* Exposure adjustment requires known timing/gain and valid frame limits; true fills the next command. */
 bool isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_stats *s, struct annibale_camera_command *c);
 /*

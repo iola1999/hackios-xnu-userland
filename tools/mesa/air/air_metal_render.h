@@ -406,8 +406,9 @@ void rwa_depth_stencil_destroy(struct rwa_depth_stencil *state);
  *     is legal and is the one exception, because the parameter exists whatever the
  *     predicate says and a pipeline whose constants make it false may configure nothing
  *     there (docs/air.md 3.1, and six of QuartzCore's 46 attributes are such).
- *   - a format whose converted type is not the type the shader declared: an integer
- *     format for a `float` member or a normalised one for a `uint` member. This is what
+ *   - a format whose converted type is not the type the shader declared: a 32-bit integer
+ *     format for a `float` member (8- and 16-bit ones are widened, as Metal does), a
+ *     normalised one for a `uint` member, or an integer of the other sign. This is what
  *     air_vertex_attribute.base_type is for, and why the frontend keeps INT and UINT
  *     apart although `int4` and `uint4` are the same <4 x i32>.
  *   - MTLVertexFormatInt1010102Normalized, UInt1010102Normalized, and the two formats

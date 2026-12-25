@@ -126,6 +126,10 @@ attrib_fill(uint8_t *mem, size_t size, const struct attrib_layout *l)
          float v[4] = { attrib_pos[i][0], attrib_pos[i][1], attrib_pos[i][2],
                         attrib_pos[i][3] };
          memcpy(e + l->pos.offset, v, sizeof(v));
+      } else if (l->pos.format == MTL_VF_SHORT4) {
+         int16_t v[4] = { (int16_t)attrib_pos[i][0], (int16_t)attrib_pos[i][1],
+                          (int16_t)attrib_pos[i][2], (int16_t)attrib_pos[i][3] };
+         memcpy(e + l->pos.offset, v, sizeof(v));
       } else {
          int16_t v[4] = { attrib_snorm16(attrib_pos[i][0]),
                           attrib_snorm16(attrib_pos[i][1]),
@@ -145,6 +149,9 @@ attrib_fill(uint8_t *mem, size_t size, const struct attrib_layout *l)
           */
          uint8_t v[4] = { 0, attrib_unorm8(attrib_uv[i][1]),
                           attrib_unorm8(attrib_uv[i][0]), 255 };
+         memcpy(e + l->uv.offset, v, sizeof(v));
+      } else if (l->uv.format == MTL_VF_UCHAR4) {
+         uint8_t v[4] = { (uint8_t)attrib_uv[i][0], (uint8_t)attrib_uv[i][1], 0, 1 };
          memcpy(e + l->uv.offset, v, sizeof(v));
       } else {
          uint8_t v[4] = { attrib_unorm8(attrib_uv[i][0]), attrib_unorm8(attrib_uv[i][1]),
@@ -600,6 +607,52 @@ run_attrib(const char *vpath, const char *vfunc, const char *fpath, const char *
                   ? "every pixel holds column 0, which is what reading the bytes in memory "
                     "order gives: the order was NOT applied"
                   : "neither picture, which is a third answer and wants reading");
+      if (diff)
+         ok = false;
+      streams[5] = (struct rwa_vertex_stream){ .buffer = narrow_stream, .offset = 0 };
+   }
+
+   /* 2b. Plain integers feeding the module's float members, which Metal widens to their
+    *     numeric value. The four corners and their coordinates are all -1, 0 or 1, so the
+    *     picture must be step 2's to the bit; read as normalised the quad would shrink to
+    *     1/32767 of its size and cover nothing.
+    */
+   struct attrib_layout integer = narrow;
+   integer.what = "the position as Short4 and the coordinate as UChar4, not normalised";
+   integer.pos.format = MTL_VF_SHORT4;
+   integer.uv.format = MTL_VF_UCHAR4;
+   struct rwa_buffer *integer_stream = rwa_buffer_create(device, 8 * integer.stride, why,
+                                                         sizeof(why));
+   if (!integer_stream) {
+      printf("air_metal_test: rwa_buffer_create (the integer stream): %s\n", why);
+      return 1;
+   }
+   attrib_fill(rwa_buffer_map(integer_stream), rwa_buffer_size(integer_stream), &integer);
+   struct rwa_render_shape integer_shape = shape;
+   attrib_configure(&integer_shape, &integer, MTL_STEP_PER_VERTEX, 1, ~0u);
+   struct rwa_render *integer_pipe =
+      rwa_render_create(device, vbitcode, vbitcode_size, vfunc, fbitcode, fbitcode_size,
+                        ffunc, &integer_shape, NULL, why, sizeof(why));
+   if (!integer_pipe) {
+      printf("air_metal_test: rwa_render_create (%s): %s\n", integer.what, why);
+      return 1;
+   }
+   {
+      struct index_picture pinteger;
+
+      streams[5] = (struct rwa_vertex_stream){ .buffer = integer_stream, .offset = 0 };
+      d = base;
+      d.vertex_count = 4;
+      if (!index_draw(integer_pipe, &d, color, color_count, &pinteger, integer.what))
+         return 1;
+      struct attrib_verdict v = attrib_judge(&pinteger);
+      printf("air_metal_test: 2b. %s\n", integer.what);
+      attrib_print(&pinteger, &v);
+      unsigned diff = index_picture_diff(&pn, &pinteger);
+      printf("air_metal_test:   %u of %u words differ from step 2: %s\n", diff,
+             TEX * TEX * 4,
+             diff ? "the integers were not widened to their own value"
+                  : "8- and 16-bit integers reach a float member as their own value");
       if (diff)
          ok = false;
       streams[5] = (struct rwa_vertex_stream){ .buffer = narrow_stream, .offset = 0 };

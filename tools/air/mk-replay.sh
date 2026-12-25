@@ -36,6 +36,16 @@ if [ ! -d "$src" ]; then
     done
     ln -s "$ROOT/tools/mesa/air" "$tree/src/compiler/air"
     ln -s "$ROOT/tools/air/air_vertex.c" "$tree/src/gallium/air_vertex.c"
+    # The attachment hints of rebase-26/0040 are freedreno's; a software rasterizer has no
+    # tile memory to spare, so loading and storing every attachment is right for it.
+    cat > "$tree/src/gallium/air_fd_hints.c" <<'C'
+#include <stdbool.h>
+struct pipe_context;
+void fd_cbufs_undefined(struct pipe_context *pctx, unsigned mask);
+void fd_cbufs_discard(struct pipe_context *pctx, unsigned mask, bool zs);
+void fd_cbufs_undefined(struct pipe_context *pctx, unsigned mask) { (void)pctx; (void)mask; }
+void fd_cbufs_discard(struct pipe_context *pctx, unsigned mask, bool zs) { (void)pctx; (void)mask; (void)zs; }
+C
     cat >> "$tree/src/gallium/meson.build" <<'MESON'
 
 foreach tool, source : {'air_run': '../compiler/air/air_run.c', 'air_vertex': 'air_vertex.c'}
@@ -46,7 +56,7 @@ executable(tool, source,
   link_with : [libgallium, libgalliumvl_stub, libws_null], build_by_default : false)
 endforeach
 
-libannibaleair = shared_library('annibaleair', '../compiler/air/air_metal.c',
+libannibaleair = shared_library('annibaleair', ['../compiler/air/air_metal.c', 'air_fd_hints.c'],
   include_directories : [inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux,
                          inc_gallium_winsys, inc_gallium_winsys_sw, inc_gallium_drivers],
   dependencies : [dep_m, idep_air, idep_mesautil, driver_swrast],
