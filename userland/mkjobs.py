@@ -333,6 +333,11 @@ for label in labels:
     if label == 'com.apple.timed':
         job['RunAtLoad'] = True
         job['KeepAlive'] = {'SuccessfulExit': False}
+    if label == 'com.apple.imagent':
+        # imagent registers with CoreTelephony on startup to receive incoming SMS and post local
+        # MobileSMS banners; stock iOS 26 runs it with RunAtLoad=True and KeepAlive on crash.
+        job['RunAtLoad'] = True
+        job['KeepAlive'] = {'SuccessfulExit': False}
     if label == 'com.apple.mobile.lockdown':
         # Preferences uses the Unix socket. Without both inherited IP sockets
         # 23G90 lockdownd creates its own wildcard listeners.
@@ -403,6 +408,11 @@ if rest:
         if retained:
             job['LaunchEvents'] = retained
         if label == 'com.apple.timed':
+            job['RunAtLoad'] = True
+            job['KeepAlive'] = {'SuccessfulExit': False}
+        if label == 'com.apple.imagent':
+            # imagent registers with CoreTelephony on startup to receive incoming SMS and post local
+            # MobileSMS banners; stock iOS 26 runs it with RunAtLoad=True and KeepAlive on crash.
             job['RunAtLoad'] = True
             job['KeepAlive'] = {'SuccessfulExit': False}
         job['StandardErrorPath'] = '/dev/console'

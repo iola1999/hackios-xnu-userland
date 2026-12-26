@@ -127,6 +127,10 @@ fixture_ioctl(int fd, unsigned long op, ...)
         errno = EAGAIN;
         return -1;
     }
+    if (op == ANNIBALE_SENSORS_GET_THERMAL_V1) {
+        errno = ENOTTY;
+        return -1;
+    }
     if (op == ANNIBALE_SENSORS_WAIT) {
         va_list args;
         va_start(args, op);

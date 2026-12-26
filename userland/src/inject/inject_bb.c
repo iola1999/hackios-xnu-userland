@@ -2,7 +2,7 @@
  * libannibale-bb.dylib: CommCenter baseband bring-up hooks for iOS 26.6.2 (23G90) on the K90.
  *
  * Loaded into CommCenter by the kernel's exec_inject list (etc/inject.conf, see src/boot/init.c).
- * The constructor does nothing in any other program. Four changes, all fail-closed:
+ * The constructor does nothing in any other program. Three changes, all fail-closed:
  *
  * 1. capabilities::ct::supportedPDPContextCount() 10 -> 4. The function in libTelephonyCapabilities.dylib
  *    (DSC VA 0x1cde14468) caches its value behind a __cxa_guard byte, and its body also relies on library
@@ -20,8 +20,7 @@
  *    active call, IPTelephonyManager computes toAP=false and asks RTPManager for a Baseband stack
  *    controller, which would drive an Apple QMI MS 0x52 bind the modem does not answer. The alias points
  *    m_controllers[Baseband] at the AVCRTPStackController object, serialized on ims::getQueue().
- * 3. IMSConfig["SMS"]["TransportFallback"] = true, applied by the same dictionary patch, only when an SMS subdictionary already exists; none is created where none was.
- * 4. capabilities::radio::getPacketFilteringVersion() (DSC VA 0x1cde144e4) cached 32-bit value -> 0, same mechanism as item 1.
+ * 3. capabilities::radio::getPacketFilteringVersion() (DSC VA 0x1cde144e4) cached 32-bit value -> 0, same mechanism as item 1.
  *    The dormancy driver takes its no-op branch at version 0 instead of sending Apple WDS packet-filter requests.
  * IMSConfig patching is suspended while VerifyCarrierBundleSignature runs on the calling thread
  * (thread-local depth maintained by the C++ wrappers): that verification re-reads carrier plists
@@ -721,7 +720,6 @@ static int bb_active;
 static void bb_maybe_nudge_rtp(bool kick_burst);
 #endif
 static uint32_t bb_patch_count;
-static uint32_t bb_sms_patch_count;
 static int bb_patch_entry_count;
 static _Thread_local uint32_t bb_verify_depth;
 
@@ -791,12 +789,7 @@ bb_patch_ims_config_plist(CFTypeRef plist, const char *src)
 	if (orig_ims == NULL || CFGetTypeID(orig_ims) != CFDictionaryGetTypeID()) {
 		return plist;
 	}
-	CFTypeRef orig_sms = CFDictionaryGetValue((CFDictionaryRef)orig_ims, CFSTR("SMS"));
-	bool patch_sms = orig_sms != NULL && CFGetTypeID(orig_sms) == CFDictionaryGetTypeID();
-	bool need_ap = !bb_ims_ap_already_patched((CFDictionaryRef)orig_ims);
-	bool need_sms = patch_sms &&
-	    CFDictionaryGetValue((CFDictionaryRef)orig_sms, CFSTR("TransportFallback")) != kCFBooleanTrue;
-	if (!need_ap && !need_sms) {
+	if (bb_ims_ap_already_patched((CFDictionaryRef)orig_ims)) {
 		return plist;
 	}
 	CFMutableDictionaryRef root_mut = CFDictionaryCreateMutableCopy(NULL, 0, root);
@@ -807,19 +800,10 @@ bb_patch_ims_config_plist(CFTypeRef plist, const char *src)
 		}
 		return plist;
 	}
-	CFMutableDictionaryRef media_mut = NULL, voap_mut = NULL, int_mut = NULL, sms_mut = NULL;
-	if (need_ap) {
-		media_mut = bb_clone_or_create(ims_mut, CFSTR("Media"));
-		voap_mut = media_mut != NULL ? bb_clone_or_create(media_mut, CFSTR("VoiceOnAP")) : NULL;
-		int_mut = bb_clone_or_create(ims_mut, CFSTR("Internal"));
-	}
-	if (need_sms) {
-		sms_mut = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)orig_sms);
-	}
-	if ((need_ap && (media_mut == NULL || voap_mut == NULL || int_mut == NULL)) || (need_sms && sms_mut == NULL)) {
-		if (sms_mut != NULL) {
-			CFRelease(sms_mut);
-		}
+	CFMutableDictionaryRef media_mut = bb_clone_or_create(ims_mut, CFSTR("Media"));
+	CFMutableDictionaryRef voap_mut = media_mut != NULL ? bb_clone_or_create(media_mut, CFSTR("VoiceOnAP")) : NULL;
+	CFMutableDictionaryRef int_mut = bb_clone_or_create(ims_mut, CFSTR("Internal"));
+	if (media_mut == NULL || voap_mut == NULL || int_mut == NULL) {
 		if (int_mut != NULL) {
 			CFRelease(int_mut);
 		}
@@ -833,35 +817,25 @@ bb_patch_ims_config_plist(CFTypeRef plist, const char *src)
 		CFRelease(root_mut);
 		return plist;
 	}
-	if (need_ap) {
-		CFDictionarySetValue(voap_mut, CFSTR("EnableAPOnlyMode"), kCFBooleanTrue);
-		CFDictionarySetValue(media_mut, CFSTR("VoiceOnAP"), voap_mut);
-		CFRelease(voap_mut);
-		CFDictionarySetValue(ims_mut, CFSTR("Media"), media_mut);
-		CFRelease(media_mut);
-		CFDictionarySetValue(int_mut, CFSTR("UseAPMediaStack"), kCFBooleanTrue);
-		CFDictionarySetValue(int_mut, CFSTR("AllowRTPStackHandover"), kCFBooleanFalse);
-		CFDictionarySetValue(ims_mut, CFSTR("Internal"), int_mut);
-		CFRelease(int_mut);
-	}
-	if (need_sms) {
-		CFDictionarySetValue(sms_mut, CFSTR("TransportFallback"), kCFBooleanTrue);
-		CFDictionarySetValue(ims_mut, CFSTR("SMS"), sms_mut);
-		CFRelease(sms_mut);
-	}
+	CFDictionarySetValue(voap_mut, CFSTR("EnableAPOnlyMode"), kCFBooleanTrue);
+	CFDictionarySetValue(media_mut, CFSTR("VoiceOnAP"), voap_mut);
+	CFRelease(voap_mut);
+	CFDictionarySetValue(ims_mut, CFSTR("Media"), media_mut);
+	CFRelease(media_mut);
+	CFDictionarySetValue(int_mut, CFSTR("UseAPMediaStack"), kCFBooleanTrue);
+	CFDictionarySetValue(int_mut, CFSTR("AllowRTPStackHandover"), kCFBooleanFalse);
+	CFDictionarySetValue(ims_mut, CFSTR("Internal"), int_mut);
+	CFRelease(int_mut);
 	CFDictionarySetValue(root_mut, CFSTR("IMSConfig"), ims_mut);
 	CFRelease(ims_mut);
 	CFRelease(plist);
 	uint32_t cnt = __atomic_add_fetch(&bb_patch_count, 1u, __ATOMIC_RELAXED);
-	uint32_t sms_total = need_sms ? __atomic_add_fetch(&bb_sms_patch_count, 1u, __ATOMIC_RELAXED) : 0u;
-	if (cnt <= 4u || (need_sms && sms_total == 1u)) {
-		bb_say("annibale: bb: patched IMSConfig (src=%s count=%u sms=%u)\n",
-		    src != NULL ? src : "?", (unsigned)cnt, (unsigned)sms_total);
+	if (cnt <= 4u) {
+		bb_say("annibale: bb: patched IMSConfig (src=%s count=%u)\n",
+		    src != NULL ? src : "?", (unsigned)cnt);
 	}
 #ifndef ANNIBALE_BB_HOST_TEST
-	if (need_ap) {
-		bb_maybe_nudge_rtp(true);
-	}
+	bb_maybe_nudge_rtp(true);
 #endif
 	return root_mut;
 }

@@ -326,6 +326,46 @@ class JobGenerationTest(unittest.TestCase):
                 self.assertEqual(data.get('EnvironmentVariables', {}).get('OS_ACTIVITY_DT_MODE'),
                                  'YES' if name == 'com.apple.CommCenter' else None)
 
+    def test_imagent_retains_run_at_load_for_sms_notifications(self):
+        """com.apple.imagent keeps RunAtLoad and crash-restart KeepAlive under --rest."""
+        script = Path(__file__).with_name('mkjobs.py')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'ios'
+            daemons = root / 'System/Library/LaunchDaemons'
+            daemons.mkdir(parents=True)
+            imagent_prog = '/System/Library/PrivateFrameworks/IMCore.framework/imagent.app/imagent'
+            other_prog = '/usr/libexec/otherd'
+            for path in (imagent_prog, other_prog):
+                (root / path.lstrip('/')).parent.mkdir(parents=True, exist_ok=True)
+                (root / path.lstrip('/')).touch()
+            (daemons / 'com.apple.imagent.plist').write_bytes(plistlib.dumps({
+                'Label': 'com.apple.imagent',
+                'ProgramArguments': [imagent_prog],
+                'RunAtLoad': True,
+                'KeepAlive': {'SuccessfulExit': False},
+                'MachServices': {
+                    'com.apple.imagent.embedded.auth': True,
+                    'com.apple.usernotifications.delegate.com.apple.MobileSMS': True,
+                },
+            }))
+            (daemons / 'com.example.otherd.plist').write_bytes(plistlib.dumps({
+                'Label': 'com.example.otherd',
+                'Program': other_prog,
+                'RunAtLoad': True,
+                'KeepAlive': {'SuccessfulExit': False},
+                'MachServices': {'com.example.otherd': True},
+            }))
+            dest = Path(directory) / 'output'
+            subprocess.run([sys.executable, str(script), '--rest', str(root), str(dest)],
+                           check=True, stdout=subprocess.DEVNULL)
+            imagent = plistlib.loads((dest / 'com.apple.imagent.plist').read_bytes())
+            self.assertIs(imagent.get('RunAtLoad'), True)
+            self.assertEqual(imagent.get('KeepAlive'), {'SuccessfulExit': False})
+            self.assertIn('com.apple.usernotifications.delegate.com.apple.MobileSMS', imagent['MachServices'])
+            other = plistlib.loads((dest / 'com.example.otherd.plist').read_bytes())
+            self.assertNotIn('RunAtLoad', other)
+            self.assertNotIn('KeepAlive', other)
+
 
 if __name__ == '__main__':
     unittest.main()

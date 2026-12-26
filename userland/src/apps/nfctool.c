@@ -5,6 +5,7 @@
  * usage: nfctool status
  *        nfctool check-owner
  *        nfctool init [--timeout MS]
+ *        nfctool read [--ndef] [--show-payload] [--timeout MS]
  *        nfctool ce-start [ESE_ID] [--power-state HEX]
  *        nfctool ce-stop
  *        nfctool raw [--timeout MS] [--max-rx N] <HEX...>
@@ -35,6 +36,7 @@ usage(void)
 	    "usage: nfctool status\n"
 	    "       nfctool check-owner\n"
 	    "       nfctool init [--timeout MS]\n"
+	    "       nfctool read [--ndef] [--show-payload] [--timeout MS]\n"
 	    "       nfctool ce-start [ESE_ID] [--power-state HEX]\n"
 	    "       nfctool ce-stop\n"
 	    "       nfctool raw [--timeout MS] [--max-rx N] <HEX...>\n");
@@ -793,6 +795,8 @@ cmd_raw(const uint8_t *tx, size_t tx_len, uint32_t timeout_ms, uint32_t max_rx)
 	return 0;
 }
 
+#include "nfctool_read.inc"
+
 int
 main(int argc, char **argv)
 {
@@ -817,6 +821,34 @@ main(int argc, char **argv)
 			return usage();
 		}
 		return cmd_init(timeout_ms);
+	}
+	if (strcmp(cmd, "read") == 0) {
+		bool read_ndef = false;
+		bool show_payload = false;
+		uint32_t timeout_ms = ANNIBALE_NFC_TIMEOUT_DEFAULT_MS;
+
+		for (int i = 2; i < argc; i++) {
+			if (strcmp(argv[i], "--ndef") == 0) {
+				read_ndef = true;
+			} else if (strcmp(argv[i], "--show-payload") == 0) {
+				show_payload = true;
+			} else if (strcmp(argv[i], "--timeout") == 0) {
+				if (i + 1 >= argc || !parse_u32(argv[i + 1], 10, ANNIBALE_NFC_TIMEOUT_MIN_MS,
+				    ANNIBALE_NFC_TIMEOUT_MAX_MS, &timeout_ms)) {
+					fprintf(stderr, "nfctool: invalid --timeout (expected %u..%u)\n",
+					    ANNIBALE_NFC_TIMEOUT_MIN_MS, ANNIBALE_NFC_TIMEOUT_MAX_MS);
+					return 2;
+				}
+				i++;
+			} else {
+				return usage();
+			}
+		}
+		if (show_payload && !read_ndef) {
+			fprintf(stderr, "nfctool: --show-payload requires --ndef\n");
+			return 2;
+		}
+		return cmd_read(read_ndef, show_payload, timeout_ms);
 	}
 	if (strcmp(cmd, "ce-start") == 0) {
 		uint32_t ese_id = 0u;

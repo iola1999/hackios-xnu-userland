@@ -529,7 +529,8 @@ test_ims_patch(void)
 	ASSERT_TRUE(bb_mock_bool_is(bb_mock_get(internal, "UseAPMediaStack"), true));
 	ASSERT_TRUE(bb_mock_bool_is(bb_mock_get(internal, "AllowRTPStackHandover"), false));
 	ASSERT_TRUE(bb_mock_bool_is(bb_mock_get(internal, "Sibling"), true));
-	ASSERT_TRUE(bb_mock_bool_is(bb_mock_get(sms, "TransportFallback"), true));
+	/* CommCenter reads SMSSettings/TransportFallback, not IMSConfig/SMS/TransportFallback: keep SMS untouched */
+	ASSERT_TRUE(bb_mock_bool_is(bb_mock_get(sms, "TransportFallback"), false));
 	ASSERT_TRUE(bb_mock_bool_is(bb_mock_get(sms, "Sibling"), true));
 	ASSERT_TRUE(bb_mock_bool_is(bb_mock_get(ims, "OtherIMSKey"), true));
 	ASSERT_TRUE(bb_mock_bool_is(bb_mock_get((CFDictionaryRef)out, "OtherRoot"), true));

@@ -30,6 +30,7 @@ sensor_reader_run(__unused void *unused)
 			input26_mag_poll();
 		}
 		poll_environment(sensor_reader.client, sensor_reader.prox_service);
+		poll_thermal(sensor_reader.client);
 		usleep(SENSOR_PASS_US);
 	}
 	return NULL;

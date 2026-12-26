@@ -235,6 +235,8 @@ bkdm1_query_aks_flags(bool *out_ok)
 	if (isExtend && !op.forUnlock && !op.forCredentialSet) {
 		op.stopOnSuccess = NO;
 		_extendEnrollOp = op;
+	} else if (_extendEnrollOp == op) {
+		_extendEnrollOp = nil;
 	}
 	return 0;
 }
