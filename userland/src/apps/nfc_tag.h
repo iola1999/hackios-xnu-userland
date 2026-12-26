@@ -431,6 +431,8 @@ struct nfc_tag_transport {
 	int  (*recv_pkt)(void *ctx, uint8_t *buf, size_t cap, uint32_t timeout_ms);
 	bool (*is_cancelled)(void *ctx);
 	void (*sleep_ms)(void *ctx, uint32_t ms);
+	/* Optional monotonic ms clock to bound wait loops across unsolicited NTFs. */
+	uint64_t (*now_ms)(void *ctx);
 };
 
 struct nfc_tag_session_result {
@@ -442,7 +444,35 @@ struct nfc_tag_session_result {
 	size_t  t2t_data_size;
 	size_t  ndef_len;
 	uint8_t ndef_buf[NFC_TAG_MAX_NDEF];
+	uint8_t last_step;
+	uint32_t skipped_ntfs;
+	uint8_t last_skipped_hdr[3];
 };
+
+static inline uint32_t
+nfc_tag_rem_ms(const struct nfc_tag_transport *io, uint64_t deadline, uint32_t fallback_ms, bool *expired)
+{
+	*expired = false;
+	if (io->now_ms == NULL) {
+		return fallback_ms;
+	}
+	uint64_t now = io->now_ms(io->ctx);
+	if (now >= deadline) {
+		*expired = true;
+		return 0u;
+	}
+	uint64_t rem = deadline - now;
+	return rem > (uint64_t)fallback_ms ? fallback_ms : (uint32_t)rem;
+}
+
+static inline void
+nfc_tag_note_skipped(struct nfc_tag_session_result *res, const struct nci_msg *msg)
+{
+	res->skipped_ntfs++;
+	res->last_skipped_hdr[0] = nci_make_b0(msg->mt, 0u, msg->gid_or_conn);
+	res->last_skipped_hdr[1] = msg->oid;
+	res->last_skipped_hdr[2] = msg->len > 255u ? 255u : (uint8_t)msg->len;
+}
 
 static inline int
 nfc_tag_recv_msg(const struct nfc_tag_transport *io, struct nci_reasm *reasm,
@@ -902,6 +932,7 @@ nfc_tag_read_session(const struct nfc_tag_transport *io, uint32_t timeout_ms,
 	nci_reasm_reset(&reasm);
 
 	/* 1. CORE_RESET_CMD(0x00 Keep Config) */
+	res->last_step = 1u;
 	clen = nci_build_core_reset_keep(cmd, sizeof(cmd));
 	err = nfc_tag_send_ctrl_wait_rsp(io, &reasm, cmd, clen, timeout_ms, 10u, true, &msg);
 	if (err != NFC_TAG_OK) {
@@ -942,6 +973,7 @@ nfc_tag_read_session(const struct nfc_tag_transport *io, uint32_t timeout_ms,
 	}
 
 	/* 2. CORE_INIT_CMD (2.x vs 1.x) */
+	res->last_step = 2u;
 	clen = res->is_nci2 ? nci_build_core_init_v2(cmd, sizeof(cmd)) : nci_build_core_init_v1(cmd, sizeof(cmd));
 	err = nfc_tag_send_ctrl_wait_rsp(io, &reasm, cmd, clen, timeout_ms, 0u, false, &msg);
 	if (err != NFC_TAG_OK) {
@@ -962,6 +994,7 @@ nfc_tag_read_session(const struct nfc_tag_transport *io, uint32_t timeout_ms,
 	}
 
 	/* 3. Map ISO-DEP Poll if controller supports ISO-DEP interface (T2T uses default FRAME) */
+	res->last_step = 3u;
 	bool has_isodep = nci_core_init_supports_iface(&init_rsp, NCI_RF_IFACE_ISO_DEP);
 	if (has_isodep) {
 		clen = nci_build_rf_discover_map_isodep(cmd, sizeof(cmd));
@@ -975,6 +1008,7 @@ nfc_tag_read_session(const struct nfc_tag_transport *io, uint32_t timeout_ms,
 	}
 
 	/* 4. Start NFC-A Passive Poll discovery (21 03 03 01 00 01) */
+	res->last_step = 4u;
 	clen = nci_build_rf_discover_poll_a(cmd, sizeof(cmd));
 	err = nfc_tag_send_ctrl_wait_rsp(io, &reasm, cmd, clen, timeout_ms, 0u, false, &msg);
 	if (err != NFC_TAG_OK) {
@@ -986,13 +1020,22 @@ nfc_tag_read_session(const struct nfc_tag_transport *io, uint32_t timeout_ms,
 	rf_started = true;
 
 	/* 5. Wait for direct RF_INTF_ACTIVATED_NTF (61 05) or RF_DISCOVER_NTF (61 03) list */
+	res->last_step = 5u;
 	struct nci_rf_discover_ntf cands[NFC_TAG_MAX_CANDIDATES];
 	size_t ncand = 0u;
 	bool collecting = false;
 	bool disc_list_complete = false;
+	uint64_t disc_deadline = (io->now_ms != NULL) ? (io->now_ms(io->ctx) + (uint64_t)timeout_ms) : 0u;
+	unsigned disc_cap = (io->now_ms != NULL) ? 256u : NFC_TAG_MAX_LOOP_PKTS;
 
-	for (unsigned i = 0; i < NFC_TAG_MAX_LOOP_PKTS; i++) {
-		err = nfc_tag_recv_msg(io, &reasm, timeout_ms, false, false, &msg);
+	for (unsigned i = 0; i < disc_cap; i++) {
+		bool expired = false;
+		uint32_t wait_ms = nfc_tag_rem_ms(io, disc_deadline, timeout_ms, &expired);
+		if (expired) {
+			err = NFC_TAG_ERR_TIMEOUT;
+			goto done;
+		}
+		err = nfc_tag_recv_msg(io, &reasm, wait_ms, false, false, &msg);
 		if (err != NFC_TAG_OK) {
 			goto done;
 		}
@@ -1025,11 +1068,14 @@ nfc_tag_read_session(const struct nfc_tag_transport *io, uint32_t timeout_ms,
 			rf_deactivated = true;
 			err = NFC_TAG_ERR_REMOVED;
 			goto done;
+		} else {
+			nfc_tag_note_skipped(res, &msg);
 		}
 	}
 
 	/* Handle multi-target / single-candidate selection after 61 03 */
 	if (!res->activated && collecting) {
+		res->last_step = 6u;
 		size_t suitable = 0u;
 		size_t chosen = 0u;
 		bool distinct_uids = false;
@@ -1075,8 +1121,15 @@ nfc_tag_read_session(const struct nfc_tag_transport *io, uint32_t timeout_ms,
 			err = NFC_TAG_ERR_PROTO;
 			goto done;
 		}
-		for (unsigned i = 0; i < NFC_TAG_MAX_LOOP_PKTS; i++) {
-			err = nfc_tag_recv_msg(io, &reasm, timeout_ms, false, false, &msg);
+		uint64_t sel_deadline = (io->now_ms != NULL) ? (io->now_ms(io->ctx) + (uint64_t)timeout_ms) : 0u;
+		for (unsigned i = 0; i < disc_cap; i++) {
+			bool expired = false;
+			uint32_t wait_ms = nfc_tag_rem_ms(io, sel_deadline, timeout_ms, &expired);
+			if (expired) {
+				err = NFC_TAG_ERR_TIMEOUT;
+				goto done;
+			}
+			err = nfc_tag_recv_msg(io, &reasm, wait_ms, false, false, &msg);
 			if (err != NFC_TAG_OK) {
 				goto done;
 			}
@@ -1095,6 +1148,7 @@ nfc_tag_read_session(const struct nfc_tag_transport *io, uint32_t timeout_ms,
 				err = NFC_TAG_ERR_REMOVED;
 				goto done;
 			}
+			nfc_tag_note_skipped(res, &msg);
 		}
 	}
 
@@ -1107,6 +1161,8 @@ nfc_tag_read_session(const struct nfc_tag_transport *io, uint32_t timeout_ms,
 		err = NFC_TAG_OK;
 		goto done;
 	}
+
+	res->last_step = 7u;
 
 	nci_credits_init(&credits, res->act.initial_credits);
 	if (res->act.act_tech_mode != NCI_DISC_MODE_POLL_A) {

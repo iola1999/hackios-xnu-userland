@@ -53,13 +53,18 @@ struct mock_pkt {
 
 struct mock_io {
 	struct mock_pkt tx[MOCK_MAX_PKTS];
-	size_t tx_count;
+	size_t   tx_count;
 	struct mock_pkt rx[MOCK_MAX_PKTS];
-	size_t rx_head;
-	size_t rx_tail;
-	int    cancel_after_rx; /* -1 = never */
-	int    rx_calls;
-	bool   cancelled;
+	size_t   rx_head;
+	size_t   rx_tail;
+	int      cancel_after_rx; /* -1 = never */
+	int      io_err_after_rx; /* -1 = never */
+	int      rx_calls;
+	bool     cancelled;
+	uint64_t sim_now_ms;
+	uint64_t rx_step_ms;      /* simulated wall-clock advance per recv_pkt */
+	uint32_t last_recv_to_ms;
+	uint32_t min_recv_to_ms;
 };
 
 static void
@@ -67,6 +72,8 @@ mock_init(struct mock_io *m)
 {
 	memset(m, 0, sizeof(*m));
 	m->cancel_after_rx = -1;
+	m->io_err_after_rx = -1;
+	m->min_recv_to_ms = 0xFFFFFFFFu;
 }
 
 static void
@@ -94,19 +101,33 @@ static int
 mock_recv(void *ctx, uint8_t *buf, size_t cap, uint32_t timeout_ms)
 {
 	struct mock_io *m = (struct mock_io *)ctx;
-	(void)timeout_ms;
 	m->rx_calls++;
+	m->last_recv_to_ms = timeout_ms;
+	if (timeout_ms < m->min_recv_to_ms) {
+		m->min_recv_to_ms = timeout_ms;
+	}
 	if (m->cancel_after_rx >= 0 && m->rx_calls >= m->cancel_after_rx) {
 		m->cancelled = true;
 		return NFC_TAG_ERR_CANCELLED;
 	}
+	if (m->io_err_after_rx >= 0 && m->rx_calls >= m->io_err_after_rx) {
+		return NFC_TAG_ERR_IO;
+	}
 	if (m->rx_head >= m->rx_tail) {
+		m->sim_now_ms += timeout_ms;
 		return NFC_TAG_ERR_TIMEOUT;
 	}
+	m->sim_now_ms += m->rx_step_ms;
 	const struct mock_pkt *p = &m->rx[m->rx_head++];
 	assert(p->len <= cap);
 	memcpy(buf, p->data, p->len);
 	return (int)p->len;
+}
+
+static uint64_t
+mock_now_ms(void *ctx)
+{
+	return ((struct mock_io *)ctx)->sim_now_ms;
 }
 
 static bool
@@ -131,6 +152,7 @@ mock_transport(struct mock_io *m)
 		.recv_pkt = mock_recv,
 		.is_cancelled = mock_is_cancelled,
 		.sleep_ms = mock_sleep,
+		.now_ms = NULL,
 	};
 	return t;
 }
@@ -624,6 +646,34 @@ test_session_faults_and_cancel(void)
 	m.cancel_after_rx = 6; /* cancels on discovery wait (6th recv) */
 	assert(nfc_tag_read_session(&io, 1000u, true, &res) == NFC_TAG_ERR_CANCELLED);
 	assert(m.tx_count >= 5u && memcmp(m.tx[m.tx_count - 1u].data, "\x21\x06\x01\x00", 4u) == 0);
+
+	/* Periodic unsolicited NTFs (every 450 ms, as seen on K90 SN220U) MUST honor wall-clock deadline! */
+	mock_init(&m);
+	io = mock_transport(&m);
+	io.now_ms = mock_now_ms;
+	push_nci2_init_ok(&m, true);
+	const uint8_t prop_ntf[] = { 0x6F, 0x02, 0x01, 0x00 };
+	for (unsigned i = 0; i < 40u; i++) {
+		mock_push_rx(&m, prop_ntf, sizeof(prop_ntf));
+	}
+	m.rx_step_ms = 450u;
+	assert(nfc_tag_read_session(&io, 1000u, true, &res) == NFC_TAG_ERR_TIMEOUT);
+	/* Must stop right after the 1000 ms window (3 packets = 1350 ms), NOT drain all 32..40 packets! */
+	assert(res.skipped_ntfs == 3u && res.last_step == 5u);
+	assert(res.last_skipped_hdr[0] == 0x6Fu && res.last_skipped_hdr[1] == 0x02u && res.last_skipped_hdr[2] == 0x01u);
+	assert(m.min_recv_to_ms == 100u); /* 1000 -> 550 -> 100 ms shrinking remaining window */
+	assert(m.tx_count == 5u && memcmp(m.tx[4].data, "\x21\x06\x01\x00", 4u) == 0);
+
+	/* Transport IO_ERROR mid-discovery reports exact step and skipped NTF header */
+	mock_init(&m);
+	io = mock_transport(&m);
+	io.now_ms = mock_now_ms;
+	push_nci2_init_ok(&m, true);
+	mock_push_rx(&m, prop_ntf, sizeof(prop_ntf));
+	m.io_err_after_rx = 7; /* 5 init pkts + 1 prop_ntf + IO_ERROR on 7th recv */
+	assert(nfc_tag_read_session(&io, 1000u, true, &res) == NFC_TAG_ERR_IO);
+	assert(res.last_step == 5u && res.skipped_ntfs == 1u);
+	assert(res.last_skipped_hdr[0] == 0x6Fu && res.last_skipped_hdr[1] == 0x02u && res.last_skipped_hdr[2] == 0x01u);
 }
 
 /* --- 7. NDEF edge cases (overflow, chunked CF=1, multi-record, URI codes) -------------------- */

@@ -12,6 +12,7 @@
 #define _NFCTOOL_READ_INC_
 
 #include <signal.h>
+#include <time.h>
 #include "nfc_tag.h"
 
 static volatile sig_atomic_t nfctool_read_interrupted;
@@ -24,8 +25,10 @@ nfctool_read_on_signal(int sig)
 }
 
 struct nfctool_dev_ctx {
-	int      fd;
-	uint32_t cur_timeout_ms;
+	int         fd;
+	uint32_t    cur_timeout_ms;
+	int         last_errno;
+	const char *last_op;
 };
 
 static int
@@ -39,12 +42,16 @@ nfctool_dev_send(void *vctx, const uint8_t *pkt, size_t len)
 	}
 	n = write(c->fd, pkt, len);
 	if (n < 0) {
+		c->last_errno = errno;
+		c->last_op = "write";
 		if (errno == EINTR) {
 			return NFC_TAG_ERR_CANCELLED;
 		}
 		return NFC_TAG_ERR_IO;
 	}
 	if ((size_t)n != len) {
+		c->last_errno = EIO;
+		c->last_op = "short_write";
 		return NFC_TAG_ERR_IO;
 	}
 	return NFC_TAG_OK;
@@ -64,12 +71,16 @@ nfctool_dev_recv(void *vctx, uint8_t *buf, size_t cap, uint32_t timeout_ms)
 			clamped = ANNIBALE_NFC_TIMEOUT_MAX_MS;
 		}
 		if (ioctl(c->fd, ANNIBALE_NFC_IOC_SET_TIMEOUT, &clamped) != 0) {
+			c->last_errno = errno;
+			c->last_op = "set_timeout";
 			return NFC_TAG_ERR_IO;
 		}
 		c->cur_timeout_ms = clamped;
 	}
 	n = read(c->fd, buf, cap);
 	if (n < 0) {
+		c->last_errno = errno;
+		c->last_op = "read";
 		if (errno == ETIMEDOUT) {
 			return NFC_TAG_ERR_TIMEOUT;
 		}
@@ -79,6 +90,17 @@ nfctool_dev_recv(void *vctx, uint8_t *buf, size_t cap, uint32_t timeout_ms)
 		return NFC_TAG_ERR_IO;
 	}
 	return (int)n;
+}
+
+static uint64_t
+nfctool_dev_now_ms(void *vctx)
+{
+	struct timespec ts;
+	(void)vctx;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return 0u;
+	}
+	return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
 }
 
 static bool
@@ -231,11 +253,14 @@ cmd_read(bool read_ndef, bool show_payload, uint32_t timeout_ms)
 
 	dctx.fd = fd;
 	dctx.cur_timeout_ms = timeout_ms;
+	dctx.last_errno = 0;
+	dctx.last_op = "none";
 	io.ctx = &dctx;
 	io.send_pkt = nfctool_dev_send;
 	io.recv_pkt = nfctool_dev_recv;
 	io.is_cancelled = nfctool_dev_cancelled;
 	io.sleep_ms = nfctool_dev_sleep_ms;
+	io.now_ms = nfctool_dev_now_ms;
 
 	err = nfc_tag_read_session(&io, timeout_ms, read_ndef, &res);
 
@@ -259,6 +284,19 @@ cmd_read(bool read_ndef, bool show_payload, uint32_t timeout_ms)
 		rc = 1;
 	} else {
 		fprintf(stderr, "nfctool: read failed: %s (%d)\n", nfc_tag_err_str(err), err);
+		if (res.skipped_ntfs > 0u) {
+			fprintf(stderr, "nfctool: skipped %u unsolicited frame(s) (last hdr=%02x %02x %02x)\n",
+			    res.skipped_ntfs, res.last_skipped_hdr[0],
+			    res.last_skipped_hdr[1], res.last_skipped_hdr[2]);
+		}
+		if (err == NFC_TAG_ERR_IO) {
+			fprintf(stderr, "nfctool: io detail: op=%s errno=%d (%s) step=%u\n",
+			    dctx.last_op, dctx.last_errno, strerror(dctx.last_errno), res.last_step);
+			memset(&info, 0, sizeof(info));
+			if (ioctl(fd, ANNIBALE_NFC_IOC_GET_INFO, &info) == 0) {
+				show_info(&info);
+			}
+		}
 		rc = 1;
 	}
 
