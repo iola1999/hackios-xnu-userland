@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #define FOD_HUD_NOTIFY          "com.annibale.fp.hud"
@@ -323,6 +324,35 @@ fod_apply_state(uint32_t state)
 	if (tx) ((void (*)(id, SEL))objc_msgSend)((id)tx, sel_registerName("commit"));
 }
 
+/* A lock-screen match can continue behind the numeric keypad. The display
+ * observer owns visibility only. The driver checks the active operation. */
+void
+sb26_refresh_fod_target(void)
+{
+	int visible = 0;
+	if (fod_cur_state && fod_root) {
+		Class cls = objc_getClass("SBLockScreenManager");
+		SEL shared = sel_registerName("sharedInstance");
+		SEL locked = sel_registerName("isUILocked");
+		SEL showing = sel_registerName("isLockScreenVisible");
+		SEL keypad = sel_registerName("isPasscodeEntryVisible");
+		id manager = cls && class_getClassMethod(cls, shared) ?
+		    ((id (*)(id, SEL))objc_msgSend)((id)cls, shared) : nil;
+		BOOL (*query)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
+		if (manager && class_getInstanceMethod(cls, locked) && class_getInstanceMethod(cls, showing) &&
+		    class_getInstanceMethod(cls, keypad)) {
+			visible = query(manager, locked) && query(manager, showing) && !query(manager, keypad);
+		}
+	}
+	static int last = -1;
+	if (!visible && last == 0) return;
+	int rc = sysctlbyname("kern.annibale.fp_lock_target", NULL, NULL, &visible, sizeof(visible));
+	if (rc != 0 || last != visible) {
+		fprintf(stderr, "sb26: fingerprint target visible=%d errno=%d\n", visible, rc ? errno : 0);
+	}
+	last = rc == 0 ? visible : -1;
+}
+
 static void
 fod_sync_from_notify(void)
 {
@@ -332,6 +362,7 @@ fod_sync_from_notify(void)
 	uint64_t packed = 0;
 	if (notify_get_state(fod_notify_tok, &packed) != NOTIFY_STATUS_OK) {
 		fod_apply_state(0u);
+		sb26_refresh_fod_target();
 		return;
 	}
 	uint32_t st = (uint32_t)(packed & 0xffu);
@@ -343,6 +374,7 @@ fod_sync_from_notify(void)
 		st = 1u;
 	}
 	fod_apply_state(st);
+	sb26_refresh_fod_target();
 }
 
 void

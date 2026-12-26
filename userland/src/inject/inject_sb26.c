@@ -39,6 +39,7 @@ extern const void *_dyld_get_shared_cache_range(size_t *);
 void sb26_install_layer_dump(void);   /* inject_sb26_layers.c */
 void sb26_install_rate(uintptr_t slide);   /* inject_sb26_rate.c */
 void sb26_install_fod_hud(void);   /* inject_sb26_fod.c */
+void sb26_refresh_fod_target(void);
 static void sb26_sync_initial_brightness(int call_bks_set);
 
 static atomic_uint activation_calls;
@@ -964,6 +965,17 @@ install_sb26(void)
     sb26_install_layer_dump();
     sb26_install_rate(slide);
     sb26_install_fod_hud();
+    static const char *const fod_changes[] = {
+        "SBLockScreenPasscodeUIVisibilityUpdatedNotification",
+        "SBLockScreenUIDidPresentNotification", "SBLockScreenUIDidDismissNotification",
+        "SBLockScreenUIDidLockNotification", "SBLockScreenUndimmedNotification",
+    };
+    for (size_t i = 0; i < sizeof(fod_changes) / sizeof(*fod_changes); i++) {
+        sb26_observe_notification(fod_changes[i], ^(id note) {
+            (void)note;
+            dispatch_async(dispatch_get_main_queue(), ^{ sb26_refresh_fod_target(); });
+        });
+    }
     install_powerdown_hooks();
     sb26_install_localization_hooks();
 }

@@ -158,6 +158,16 @@ input_loop(IOHIDServiceClientRef screen, IOHIDServiceClientRef buttons, int devi
 		if (count++ < 4) {
 			say("annibale: input: sample type %u finger %u at %u %u\n", t.type, t.finger, t.x, t.y);
 		}
+		int mode_low = touch_mode & 0xff;
+		if (t.type == ANNIBALE_TOUCH_FOD_WAKE) {
+			/* A display transition can overtake the queued wake request.
+			 * Never deliver it as a touch to an already lit display. */
+			if (mode_low == ANNIBALE_TOUCH_MODE_TAP) {
+				t.type = ANNIBALE_TOUCH_DOWN;
+				send_wake_tap(screen, &t, read_at);
+			}
+			continue;
+		}
 		if (t.type > ANNIBALE_TOUCH_UP) {
 			send_button(buttons, &t);
 			continue;
@@ -165,7 +175,6 @@ input_loop(IOHIDServiceClientRef screen, IOHIDServiceClientRef buttons, int devi
 		if (t.finger >= MAX_FINGERS) {
 			continue;
 		}
-		int mode_low = touch_mode & 0xff;
 		if (mode_low == ANNIBALE_TOUCH_MODE_TAP || mode_low == ANNIBALE_TOUCH_MODE_NONE) {
 			for (unsigned i = 0; i < MAX_FINGERS; i++) {
 				if (fingers[i].state >= ANN_FINGER_ACTIVE_INNER) {

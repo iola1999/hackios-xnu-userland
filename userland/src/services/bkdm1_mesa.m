@@ -824,7 +824,7 @@ bkdm1_query_aks_flags(bool *out_ok)
 		}
 		int warmRC = listRC ?: ENOENT;
 		if (!listRC && count) {
-			struct annibale_fp_match_req warm = { .uid = uid, .wait_finger = 2u };
+			struct annibale_fp_match_req warm = { .uid = uid, .wait_finger = 2u, .for_unlock = forUnlock };
 			warmRC = ioctl(_devFd, ANNIBALE_FP_IOC_MATCH, &warm) == 0 ? 0 : (errno ?: EIO);
 			BK_TRACE("match.warm source=%llu errno=%d", (unsigned long long)seq, warmRC);
 		}

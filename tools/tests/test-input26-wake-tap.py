@@ -87,9 +87,11 @@ static const struct { uint32_t type, finger, mode; } samples[] = {
 	{ ANNIBALE_TOUCH_DOWN, 0, 0x1 }, { ANNIBALE_TOUCH_UP, 0, 0x1 },         /* lit: a plain tap */
 	{ ANNIBALE_TOUCH_DOWN, 0, 0xff }, { ANNIBALE_TOUCH_UP, 0, 0xff },       /* no touch wanted at all */
 	{ ANNIBALE_BUTTON_DOWN, ANNIBALE_BUTTON_LOCK, 0x1fe }, { ANNIBALE_BUTTON_UP, ANNIBALE_BUTTON_LOCK, 0x1fe },
+	{ ANNIBALE_TOUCH_FOD_WAKE, 0, 0x1fe }, { ANNIBALE_TOUCH_FOD_WAKE, 0, 0x101 },
+	{ ANNIBALE_TOUCH_FOD_WAKE, 0, 0xff },
 };
 static unsigned at;
-static const unsigned sent_after[] = { 2, 2, 4, 4, 6, 6, 6, 7, 8, 8, 8, 9, 10 };
+static const unsigned sent_after[] = { 2, 2, 4, 4, 6, 6, 6, 7, 8, 8, 8, 9, 10, 12, 12, 12 };
 
 static ssize_t
 fixture_read(int fd, void *buffer, size_t length)
@@ -110,6 +112,7 @@ fixture_read(int fd, void *buffer, size_t length)
 		}
 		assert(sent[6].touch && !is_wake(6) && (sent[6].finger & 0x20000) == 0 && !sent[7].touch);
 		assert(sent[8].type == TYPE_KEYBOARD && sent[9].type == TYPE_KEYBOARD);
+		assert(is_wake(10) && !sent[11].touch && (sent[11].hand & 0x20000));
 		_exit(0);
 	}
 	touch_mode = (int)samples[at].mode;

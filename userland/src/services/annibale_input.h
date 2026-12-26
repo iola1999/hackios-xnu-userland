@@ -23,6 +23,7 @@
 #define ANNIBALE_TOUCH_UP        3       /* it has lifted (x, y: where it was last) */
 #define ANNIBALE_BUTTON_DOWN     4       /* a hardware button; `finger` says which (ANNIBALE_BUTTON_*), x and y are 0 */
 #define ANNIBALE_BUTTON_UP       5
+#define ANNIBALE_TOUCH_FOD_WAKE  6       /* wake request only, never a coordinate sample */
 
 #define ANNIBALE_BUTTON_LOCK     1       /* the side button */
 #define ANNIBALE_BUTTON_VOLUME_UP 2
