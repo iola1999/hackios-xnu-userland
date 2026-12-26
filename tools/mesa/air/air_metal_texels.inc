@@ -351,11 +351,12 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
     * that a single memcpy would pass every test here and then tear on the phone, where
     * freedreno's pitch is aligned and softpipe's is not.
     */
-   size_t texel_row = (size_t)box.width * util_format_get_blocksize(texture->res->format);
+   size_t texel_row = util_format_get_stride(texture->res->format, box.width);
+   unsigned rows = util_format_get_nblocksy(texture->res->format, box.height);
    uint8_t *dst = bytes;
    for (int z = 0; z < box.depth; z++)
-      for (int y = 0; y < box.height; y++)
-         memcpy(dst + ((size_t)z * box.height + y) * row,
+      for (unsigned y = 0; y < rows; y++)
+         memcpy(dst + ((size_t)z * rows + y) * row,
                 map + (size_t)z * xfer->layer_stride + (size_t)y * xfer->stride, texel_row);
 
    pipe->texture_unmap(pipe, xfer);

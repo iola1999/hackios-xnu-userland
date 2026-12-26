@@ -101,12 +101,11 @@ rwa_buffer_fill_nowait(struct rwa_buffer *dst, size_t offset, size_t size, uint8
    return 0;
 }
 
-int
-rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset,
-                struct rwa_buffer *dst, size_t dst_offset, size_t size,
-                char *why, size_t why_size)
+static int
+do_buffer_copy(struct rwa_buffer *src, size_t src_offset,
+               struct rwa_buffer *dst, size_t dst_offset, size_t size,
+               bool wait, char *why, size_t why_size)
 {
-   RWA_LOCKED;
    if (!src || !dst || src->device != dst->device) {
       say(why, why_size, "buffer copy requires two buffers from one device");
       return -1;
@@ -127,14 +126,68 @@ rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset,
       say(why, why_size, "overlapping buffer copy ranges are unsupported");
       return -1;
    }
-   struct pipe_context *pipe = src->device->pipe;
+   struct rwa_device *device = src->device;
+   struct pipe_context *pipe = device->pipe;
    if (!pipe->resource_copy_region) {
       say(why, why_size, "the driver has no resource copy operation");
       return -1;
    }
-   struct pipe_box box = { .x = src_offset, .width = size, .height = 1, .depth = 1 };
-   pipe->resource_copy_region(pipe, dst->res, 0, dst_offset, 0, 0, src->res, 0, &box);
-   return finish_or_say_why(src->device, true, "buffer copy", why, why_size);
+   /* Pull caller mirror edits and flush GPU-written buffer textures before copying so
+    * neither source nor partially overwritten destination ranges carry stale bytes. */
+   buffer_mirror_pull(src);
+   if (dst != src)
+      buffer_mirror_pull(dst);
+   struct rwa_btex_pin src_stack[16], *src_pins = src_stack;
+   struct rwa_btex_pin dst_stack[16], *dst_pins = dst_stack;
+   unsigned src_n = 0, dst_n = 0;
+   if (__atomic_load_n(&device->written_buffer_textures, __ATOMIC_ACQUIRE) != 0)
+      src_n = buffer_textures_collect(device, src, true, src_stack, ARRAY_SIZE(src_stack), &src_pins);
+   if (__atomic_load_n(&device->buffer_textures_count, __ATOMIC_ACQUIRE) != 0)
+      dst_n = buffer_textures_collect(device, dst, false, dst_stack, ARRAY_SIZE(dst_stack), &dst_pins);
+   for (unsigned i = 0; i < src_n; i++)
+      if (src_pins[i].b->written && buffer_texture_download(src_pins[i].b, why, why_size)) {
+         buffer_textures_release(dst_pins, dst_n, dst_stack);
+         buffer_textures_release(src_pins, src_n, src_stack);
+         return -1;
+      }
+   for (unsigned i = 0; i < dst_n; i++)
+      if (dst_pins[i].b->written && buffer_texture_download(dst_pins[i].b, why, why_size)) {
+         buffer_textures_release(dst_pins, dst_n, dst_stack);
+         buffer_textures_release(src_pins, src_n, src_stack);
+         return -1;
+      }
+   struct pipe_box box = { .x = (int)src_offset, .width = (int)size, .height = 1, .depth = 1 };
+   pipe->resource_copy_region(pipe, dst->res, 0, (unsigned)dst_offset, 0, 0, src->res, 0, &box);
+   if (wait || dst->mirror || dst_n > 0) {
+      if (finish_or_say_why(device, true, wait ? "buffer copy" : "buffer copy nowait", why, why_size)) {
+         buffer_textures_release(dst_pins, dst_n, dst_stack);
+         buffer_textures_release(src_pins, src_n, src_stack);
+         return -1;
+      }
+      if (dst->mirror && dst->map) {
+         memcpy((char *)dst->mirror + dst_offset, (const char *)dst->map + dst_offset, size);
+         dst->mirror_hashed = false;
+         buffer_mirror_pull(dst);
+      }
+      for (unsigned i = 0; i < dst_n; i++)
+         if (dst_pins[i].b->source == dst && buffer_texture_upload(dst_pins[i].b, why, why_size)) {
+            buffer_textures_release(dst_pins, dst_n, dst_stack);
+            buffer_textures_release(src_pins, src_n, src_stack);
+            return -1;
+         }
+   }
+   buffer_textures_release(dst_pins, dst_n, dst_stack);
+   buffer_textures_release(src_pins, src_n, src_stack);
+   return 0;
+}
+
+int
+rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset,
+                struct rwa_buffer *dst, size_t dst_offset, size_t size,
+                char *why, size_t why_size)
+{
+   RWA_LOCKED;
+   return do_buffer_copy(src, src_offset, dst, dst_offset, size, true, why, why_size);
 }
 
 int
@@ -143,49 +196,124 @@ rwa_buffer_copy_nowait(struct rwa_buffer *src, size_t src_offset,
                        char *why, size_t why_size)
 {
    RWA_LOCKED;
+   return do_buffer_copy(src, src_offset, dst, dst_offset, size, false, why, why_size);
+}
+
+int
+rwa_buffer_copy_to_texture(struct rwa_buffer *src, size_t src_offset,
+                           size_t bytes_per_row, size_t bytes_per_image,
+                           struct rwa_texture *dst, unsigned dst_level,
+                           unsigned dst_slice, const unsigned dst_origin[3],
+                           const unsigned size[3], char *why, size_t why_size)
+{
+   RWA_LOCKED;
    if (!src || !dst || src->device != dst->device) {
-      say(why, why_size, "buffer copy requires two buffers from one device");
+      say(why, why_size, "buffer-to-texture copy requires a buffer and texture from one device");
       return -1;
    }
-   if (!size || src_offset > src->size || size > src->size - src_offset ||
-       dst_offset > dst->size || size > dst->size - dst_offset ||
-       src_offset > INT32_MAX || dst_offset > INT32_MAX ||
-       size > (size_t)INT32_MAX - src_offset || size > (size_t)INT32_MAX - dst_offset) {
-      say(why, why_size, "buffer copy range is empty, out of bounds or exceeds Gallium's signed coordinates");
+   if (!src->map) {
+      say(why, why_size, "buffer-to-texture source buffer is not mapped");
       return -1;
    }
-   if (argbuf_has_encodings(src) || argbuf_has_encodings(dst)) {
-      say(why, why_size, "copying buffers with argument-buffer encodings is unsupported");
+   if (!dst_origin || !size) {
+      say(why, why_size, "buffer-to-texture copy requires destination origin and size");
       return -1;
    }
-   if (src->res == dst->res &&
-       src_offset < dst_offset + size && dst_offset < src_offset + size) {
-      say(why, why_size, "overlapping buffer copy ranges are unsupported");
+   if (!texture_require_backing(dst, "buffer-to-texture copy", why, why_size))
+      return -1;
+   if (src_offset > src->size) {
+      say(why, why_size, "buffer-to-texture source offset %zu exceeds %zu-byte buffer",
+          src_offset, src->size);
       return -1;
    }
-   struct pipe_context *pipe = src->device->pipe;
-   if (!pipe->resource_copy_region) {
-      say(why, why_size, "the driver has no resource copy operation");
+   size_t avail = src->size - src_offset;
+   unsigned level = dst_level;
+   if (!resource_level(dst, &level, why, why_size))
       return -1;
-   }
-   struct pipe_box box = { .x = src_offset, .width = size, .height = 1, .depth = 1 };
-   pipe->resource_copy_region(pipe, dst->res, 0, dst_offset, 0, 0, src->res, 0, &box);
-   struct rwa_device *device = src->device;
-   struct rwa_btex_pin stack[16], *pins = NULL;
-   unsigned n = buffer_textures_collect(device, dst, false, stack, ARRAY_SIZE(stack), &pins);
-   if (n > 0) {
-      if (finish_or_say_why(device, true, "buffer copy nowait", why, why_size)) {
-         buffer_textures_release(pins, n, stack);
+   bool pvrtc = pvrtc_format(dst->shape.pixel_format);
+   size_t slice_stride = 0;
+   if (!pvrtc) {
+      struct pipe_box box;
+      size_t row = 0;
+      if (!texture_box(dst, level, dst_slice, dst_origin, size, &box, why, why_size) ||
+          !caller_stride(dst, &box, bytes_per_row, &row, why, why_size))
+         return -1;
+      size_t least_row = util_format_get_stride(dst->res->format, box.width);
+      unsigned rows = util_format_get_nblocksy(dst->res->format, box.height);
+      if (rows > 0 && row > SIZE_MAX / rows) {
+         say(why, why_size, "buffer-to-texture row stride overflows slice size");
          return -1;
       }
+      size_t packed_slice = row * rows;
+      size_t need_slice = rows > 0 ? row * (rows - 1) + least_row : 0;
+      if (box.depth > 1) {
+         slice_stride = bytes_per_image ? bytes_per_image : packed_slice;
+         if (slice_stride < packed_slice) {
+            say(why, why_size, "%zu bytes per image for %ux%u %s, which needs %zu",
+                slice_stride, box.width, box.height, dst->format_name, packed_slice);
+            return -1;
+         }
+         size_t tail_slices = (size_t)(box.depth - 1);
+         if (need_slice > avail || (slice_stride > 0 && tail_slices > (avail - need_slice) / slice_stride)) {
+            say(why, why_size, "buffer-to-texture copy of %ux%ux%u exceeds %zu bytes available at offset %zu",
+                box.width, box.height, box.depth, avail, src_offset);
+            return -1;
+         }
+      } else if (need_slice > avail) {
+         say(why, why_size, "buffer-to-texture copy of %ux%u needs %zu bytes, only %zu available at offset %zu",
+             box.width, box.height, need_slice, avail, src_offset);
+         return -1;
+      }
+   } else {
+      struct pipe_box box;
+      if (!texture_box(dst, level, dst_slice, NULL, NULL, &box, why, why_size))
+         return -1;
+      unsigned w = (unsigned)box.width, h = (unsigned)box.height;
+      unsigned bw = pvrtc_block_width(dst->shape.pixel_format);
+      size_t blocks_row = (size_t)DIV_ROUND_UP(w, bw) * PVRTC_BLOCK_BYTES;
+      unsigned rows = DIV_ROUND_UP(h, PVRTC_BLOCK_HEIGHT);
+      size_t row = bytes_per_row ? bytes_per_row : blocks_row;
+      if (bytes_per_row && bytes_per_row < blocks_row) {
+         say(why, why_size, "%zu bytes per row of blocks for %ux%u %s, which needs %zu",
+             bytes_per_row, w, h, dst->format_name, blocks_row);
+         return -1;
+      }
+      size_t need = rows > 0 ? row * (rows - 1) + blocks_row : 0;
+      if (need > avail) {
+         say(why, why_size, "PVRTC buffer-to-texture copy needs %zu bytes, only %zu available at offset %zu",
+             need, avail, src_offset);
+         return -1;
+      }
+   }
+   struct rwa_device *device = src->device;
+   if (finish_or_say_why(device, false, "buffer-to-texture copy", why, why_size) != 0)
+      return -1;
+   buffer_mirror_pull(src);
+   if (__atomic_load_n(&device->written_buffer_textures, __ATOMIC_ACQUIRE) != 0) {
+      struct rwa_btex_pin stack[16], *pins = NULL;
+      unsigned n = buffer_textures_collect(device, src, true, stack, ARRAY_SIZE(stack), &pins);
       for (unsigned i = 0; i < n; i++)
-         if (pins[i].b->source == dst && buffer_texture_upload(pins[i].b, why, why_size)) {
+         if (pins[i].b->written && buffer_texture_download(pins[i].b, why, why_size) != 0) {
             buffer_textures_release(pins, n, stack);
             return -1;
          }
+      buffer_textures_release(pins, n, stack);
    }
-   buffer_textures_release(pins, n, stack);
-   return 0;
+   if (buffer_texture_sync_aliases(dst, why, why_size) != 0)
+      return -1;
+   const uint8_t *base = (const uint8_t *)src->map + src_offset;
+   if (!pvrtc && dst->res->target == PIPE_TEXTURE_3D && size[2] > 1 && bytes_per_image != 0) {
+      for (unsigned z = 0; z < size[2]; z++) {
+         unsigned slice_origin[3] = { dst_origin[0], dst_origin[1], dst_origin[2] + z };
+         unsigned slice_size[3] = { size[0], size[1], 1 };
+         if (rwa_texture_write(dst, dst_level, dst_slice, slice_origin, slice_size,
+                               base + (size_t)z * slice_stride, bytes_per_row, why, why_size) != 0)
+            return -1;
+      }
+      return 0;
+   }
+   return rwa_texture_write(dst, dst_level, dst_slice, dst_origin, size, base,
+                            bytes_per_row, why, why_size);
 }
 
 static bool
