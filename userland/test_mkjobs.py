@@ -455,6 +455,160 @@ class JobGenerationTest(unittest.TestCase):
                            stdout=subprocess.DEVNULL)
             self.assertTrue((dest_allow / 'com.apple.seld.plist').exists())
 
+    def test_lskdd_fairplay_and_fileindexerd_denied_while_live_daemons_kept(self):
+        """No-SEP crash-loopers (lskdd/lskdP7d/fairplayd.*/fileindexerd) stay denied while live services remain."""
+        script = Path(__file__).with_name('mkjobs.py')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'ios'
+            daemons = root / 'System/Library/LaunchDaemons'
+            daemons.mkdir(parents=True)
+            ff_dir = root / 'System/Library/FeatureFlags/Domain'
+            ff_dir.mkdir(parents=True)
+            # Force FileIndexer/IndexerDaemon enabled to prove explicit DENY guards against future flag flips.
+            (ff_dir / 'FileIndexer.plist').write_bytes(plistlib.dumps({
+                'IndexerDaemon': {'Enabled': True},
+            }))
+
+            blocked_specs = [
+                ('com.apple.lskdd', '/usr/libexec/lskdd', {'com.apple.lskdd': True},
+                 {'_LimitLoadFromDeviceTree': 'device-supports-gf2', 'ThrottleInterval': 0}),
+                ('com.apple.lskdP7d', '/usr/libexec/lskdP7d', {'com.apple.lskdd': True},
+                 {'_LimitLoadToDeviceTree': 'device-supports-gf2', 'ThrottleInterval': 0}),
+                ('com.apple.fairplayd.H2', '/usr/sbin/fairplayd.H2', {'com.apple.fairplayd.versioned': True}, {}),
+                ('com.apple.fairplayd.A2', '/usr/sbin/fairplayd.A2', {'com.apple.fairplayd.versioned': True}, {}),
+                ('com.apple.fairplayd.T2', '/usr/sbin/fairplayd.T2', {'com.apple.fairplayd.versioned': True}, {}),
+                ('com.apple.fileindexerd', '/usr/libexec/fileindexerd', {'com.apple.FileIndexer': True},
+                 {'Disabled': {'#Then': True, '#IfFeatureFlagDisabled': 'FileIndexer/IndexerDaemon'}}),
+            ]
+            kept_specs = [
+                ('com.apple.fairplaydeviceidentityd', '/usr/libexec/fairplaydeviceidentityd',
+                 {'com.apple.fairplaydeviceidentityd': True}),
+                ('com.apple.accessibility.heard', '/usr/libexec/heard',
+                 {'com.apple.accessibility.heard': True}),
+                ('com.apple.cloudpaird', '/usr/libexec/audioaccessoryd',
+                 {'com.apple.BTServer.cloudpairing': True, 'com.apple.AudioAccessoryServices': True}),
+            ]
+            for label, prog, services, extra in blocked_specs:
+                binary = root / prog.lstrip('/')
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.touch()
+                (daemons / f'{label}.plist').write_bytes(plistlib.dumps({
+                    'Label': label, 'Program': prog, 'MachServices': services, **extra,
+                }))
+            for label, prog, services in kept_specs:
+                binary = root / prog.lstrip('/')
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.touch()
+                (daemons / f'{label}.plist').write_bytes(plistlib.dumps({
+                    'Label': label, 'Program': prog, 'MachServices': services,
+                }))
+
+            for tag, allow in (('empty', ''), ('k90_default', 'com.apple.dmd audio bluetooth')):
+                dest = Path(directory) / f'out_{tag}'
+                subprocess.run([sys.executable, str(script), '--rest', str(root), str(dest)],
+                               check=True, env=dict(os.environ, ALLOW=allow),
+                               stdout=subprocess.DEVNULL)
+                for label, _, _, _ in blocked_specs:
+                    self.assertFalse((dest / f'{label}.plist').exists(), f'{tag}: {label}')
+                for label, _, services in kept_specs:
+                    job = plistlib.loads((dest / f'{label}.plist').read_bytes())
+                    self.assertEqual(job['MachServices'], services, f'{tag}: {label}')
+
+    def test_non_ios_variant_plists_filtered_in_rest_mode(self):
+        """_LimitLoadToVariant IsDarwinOS/HasFactoryContent plists are excluded in --rest so iOS jobs stay active."""
+        script = Path(__file__).with_name('mkjobs.py')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'ios'
+            daemons = root / 'System/Library/LaunchDaemons'
+            daemons.mkdir(parents=True)
+            for name in ('sysdiagnosed', 'corerepaird', 'sysmond', 'systemstatusd', 'logd'):
+                prog = root / 'usr/libexec' / name
+                prog.parent.mkdir(parents=True, exist_ok=True)
+                prog.touch()
+
+            plists = {
+                'com.apple.sysdiagnose.darwinos.plist': {
+                    'Label': 'com.apple.sysdiagnose', 'Program': '/usr/libexec/sysdiagnosed',
+                    'MachServices': {'com.apple.sysdiagnose.service.xpc': True},
+                    '_LimitLoadToVariant': ['IsDarwinOS'],
+                },
+                'com.apple.sysdiagnose.plist': {
+                    'Label': 'com.apple.sysdiagnose', 'Program': '/usr/libexec/sysdiagnosed',
+                    'MachServices': {'com.apple.sysdiagnose.service.xpc': True},
+                    '_LimitLoadFromVariant': 'IsDarwinOS',
+                },
+                'com.apple.corerepaird.darwinos.plist': {
+                    'Label': 'com.apple.corerepaird', 'Program': '/usr/libexec/corerepaird',
+                    'MachServices': {'com.apple.corerepair': True},
+                    '_LimitLoadToVariant': 'IsDarwinOS',
+                },
+                'com.apple.corerepaird.plist': {
+                    'Label': 'com.apple.corerepaird', 'Program': '/usr/libexec/corerepaird',
+                    'MachServices': {'com.apple.corerepair': True},
+                    '_LimitLoadFromVariant': 'IsDarwinOS',
+                },
+                'com.apple.sysmond.darwinos.plist': {
+                    'Label': 'com.apple.sysmond', 'Program': '/usr/libexec/sysmond',
+                    'MachServices': {'com.apple.sysmond': True},
+                    '_LimitLoadToVariant': 'IsDarwinOS',
+                },
+                'com.apple.systemstatusd-nonui.plist': {
+                    'Label': 'com.apple.systemstatusd', 'Program': '/usr/libexec/systemstatusd',
+                    'MachServices': {'com.apple.systemstatus': True},
+                    '_LimitLoadToVariant': 'HasFactoryContent',
+                },
+                'com.apple.systemstatusd.plist': {
+                    'Label': 'com.apple.systemstatusd', 'Program': '/usr/libexec/systemstatusd',
+                    'MachServices': {'com.apple.systemstatus': True},
+                    '_LimitLoadFromVariant': 'HasFactoryContent',
+                },
+                'com.apple.logd.plist': {
+                    'Label': 'com.apple.logd', 'Program': '/usr/libexec/logd',
+                    'MachServices': {'com.apple.logd': True},
+                    '_LimitLoadToVariant': 'HasFullLogging',
+                },
+            }
+            for fname, body in plists.items():
+                (daemons / fname).write_bytes(plistlib.dumps(body))
+
+            dest = Path(directory) / 'out'
+            subprocess.run([sys.executable, str(script), '--rest', str(root), str(dest)],
+                           check=True, env=dict(os.environ, ALLOW=''),
+                           stdout=subprocess.DEVNULL)
+            generated = {p.name for p in dest.iterdir()}
+            self.assertEqual(generated, {
+                'com.apple.sysdiagnose.plist',
+                'com.apple.corerepaird.plist',
+                'com.apple.systemstatusd.plist',
+                'com.apple.logd.plist',
+            })
+
+    def test_mkcache_excludes_jetsamproperties_plists(self):
+        """mkcache.py keeps com.apple.jetsamproperties.*.plist out of cache['LaunchDaemons']."""
+        mkcache = Path(__file__).with_name('mkcache.py')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            apple_cache = root / 'apple.plist'
+            apple_cache.write_bytes(plistlib.dumps({
+                'LaunchDaemons': {'/System/Library/LaunchDaemons/com.apple.old.plist': {'Label': 'com.apple.old'}},
+                'VersionNumber': 7,
+            }, fmt=plistlib.FMT_BINARY))
+            jobs = root / 'LaunchDaemons'
+            jobs.mkdir()
+            (jobs / 'com.apple.demo.plist').write_bytes(plistlib.dumps({
+                'Label': 'com.apple.demo', 'Program': '/usr/libexec/demo',
+            }, fmt=plistlib.FMT_BINARY))
+            (jobs / 'com.apple.jetsamproperties.V57.plist').write_bytes(plistlib.dumps({
+                'Version4': {'System': {'Override': {'Global': {'UserReclaimableLimit': 58}}}},
+            }, fmt=plistlib.FMT_BINARY))
+            out = root / 'out.plist'
+            subprocess.run([sys.executable, str(mkcache), str(apple_cache), str(jobs), str(out)],
+                           check=True, stdout=subprocess.DEVNULL)
+            cache = plistlib.loads(out.read_bytes())
+            self.assertEqual(list(cache['LaunchDaemons'].keys()),
+                             ['/System/Library/LaunchDaemons/com.apple.demo.plist'])
+            self.assertEqual(cache['VersionNumber'], 7)
+
 
 if __name__ == '__main__':
     unittest.main()

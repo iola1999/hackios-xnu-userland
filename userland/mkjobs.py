@@ -166,10 +166,20 @@ DENY = ('watchdog', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'softwareupdate',
         # waits for; it now runs through a session.)
         'homed', 'routined', 'duetexpertd', 'com.apple.dmd', 'syncdefaultsd', 'photoanalysisd',
         'nearbyd',
-        # fairplayd.H2 requires FairPlayIOKit (absent here) and exits(0) immediately while launchd keeps
-        # com.apple.fairplayd.versioned / HostSpecialPort 17 receive rights alive, hanging locationd SAPInit
-        # MIG 5395 -> passd -> Passbook; fairplaydeviceidentityd remains allowed below.
-        'fairplayd.H2',
+        # fairplayd.* (H2 on iPhone, A2 on iPad, T2 on Apple TV) requires FairPlayIOKit (absent here)
+        # and exits immediately while launchd keeps com.apple.fairplayd.versioned / HostSpecialPort 17
+        # receive rights alive, hanging locationd SAPInit MIG 5395 -> passd -> Passbook;
+        # fairplaydeviceidentityd remains allowed below.
+        'fairplayd.H2', 'fairplayd.A2', 'fairplayd.T2',
+        # lskdd and lskdP7d (FairPlay Live Streaming Key Delivery Daemon, paired on device-supports-gf2)
+        # both register MachServices com.apple.lskdd with ThrottleInterval=0 and require absent
+        # FairPlayIOKitUserClient / SEP. Without SEP they exit immediately while launchd holds the
+        # receive right open, stalling mediaplaybackd HLS setup until CoreMedia's 100 s XPC watchdog.
+        'com.apple.lskdd', 'com.apple.lskdP7d',
+        # fileindexerd probes unsupported APFS/HFS volume fsctls and EndpointSecurity and aborts with
+        # ENODEV. 23G90 currently disables it via FileIndexer/IndexerDaemon, so denying it explicitly
+        # prevents future feature-flag flips from re-enabling boot-time crash loops.
+        'com.apple.fileindexerd',
         # com.apple.seld manages Apple Stockholm eSE hardware and depends on com.apple.nfcd (denied above).
         # Without nfcd, NearField keeps hwSupport=0 (neither Supported=2 nor None=4), so seld still listens
         # on com.apple.seld.tsmmanager and queues deleteAllWalletAppletsAndCleanupWithTSMWithCompletion: in
@@ -193,6 +203,15 @@ assert not any(word in 'com.apple.avconferenced' for word in DENY), "avconferenc
 assert not any(word in 'com.apple.mobileassetd' for word in DENY), "mobileassetd must not be in DENY"
 assert not any(word in 'com.apple.devicedataresetd' for word in DENY), "devicedataresetd must not be in DENY"
 assert not any(word in 'com.apple.passd' for word in DENY), "passd must not be in DENY"
+assert not any(word in 'com.apple.accessibility.heard' for word in DENY), "heard must not be in DENY"
+assert not any(word in 'com.apple.cloudpaird' for word in DENY), "cloudpaird must not be in DENY"
+assert not any(word in 'com.apple.CommCenter' for word in DENY), "CommCenter must not be in DENY"
+assert not any(word in 'com.apple.sysdiagnose' for word in DENY), "sysdiagnose must not be in DENY"
+assert not any(word in 'com.apple.systemstatusd' for word in DENY), "systemstatusd must not be in DENY"
+
+# Variant-only plists that never load on standard UI iOS and would sort before and shadow the real
+# iOS plist of the same Label (e.g. com.apple.sysdiagnose.darwinos.plist before com.apple.sysdiagnose.plist).
+NON_IOS_VARIANTS = frozenset(('IsDarwinOS', 'HasFactoryContent'))
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
@@ -268,6 +287,16 @@ def resolve_feature_flags(node, flags):
                 out.append(rv)
         return out
     return node
+
+
+def is_non_ios_variant(job):
+    """Return True when _LimitLoadToVariant restricts a job to non-UI/DarwinOS variants."""
+    variant = job.get('_LimitLoadToVariant')
+    if isinstance(variant, str):
+        return variant in NON_IOS_VARIANTS
+    if isinstance(variant, list):
+        return bool(variant) and any(v in NON_IOS_VARIANTS for v in variant)
+    return False
 
 
 def normalize_job_plist(job, flags):
@@ -374,7 +403,7 @@ if rest:
         with open(f'{directory}/{name}', 'rb') as f:
             job = normalize_job_plist(plistlib.load(f), FEATURE_FLAGS)
         program = job.get('Program') or (job.get('ProgramArguments') or [''])[0]
-        if job.get('Disabled') is True or not job.get('MachServices') or not present(program):
+        if job.get('Disabled') is True or is_non_ios_variant(job) or not job.get('MachServices') or not present(program):
             continue
         # The XPC activities a job declares under LaunchEvents stay: a job that checks in with
         # XPC_ACTIVITY_CHECK_IN reads its criteria from them. With them taken out, osanalyticshelper's
