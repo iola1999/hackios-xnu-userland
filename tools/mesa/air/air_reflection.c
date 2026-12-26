@@ -732,10 +732,19 @@ air_stage_reflection(void *mem_ctx, const struct air_module *module,
          bool is_void = !strcmp(type_name, "void");
          bool has_size = md_key_uint(node, "air.arg_type_size", &size);
          bool has_align = md_key_uint(node, "air.arg_type_align_size", &alignment);
+         bool has_sti = md_key(node, "air.struct_type_info") >= 0;
          if (!md_key_uint(node, "air.address_space", &addrspace) ||
              addrspace < 1 || addrspace > 3 || !pointer ||
-             pointer->kind != AIR_TYPE_POINTER || pointer->addrspace != addrspace ||
-             (!is_void && (!has_size || !has_align))) {
+             pointer->kind != AIR_TYPE_POINTER || pointer->addrspace != addrspace) {
+            reflection_error(&c, "reflection: buffer %s has incomplete type size or address space", name);
+            goto fail;
+         }
+         /* Forward-declared or opaque pointees (such as constant metal::rasterization_rate_map_data *
+          * or incomplete struct pointers in VFX.framework) omit air.arg_type_size and
+          * air.arg_type_align_size. Native Metal reflects them as MTLDataTypeNone with dataSize 0. */
+         bool opaque_pointee = !has_sti && (!has_size || !has_align) &&
+                               (is_void || addrspace == 1 || addrspace == 2);
+         if (!opaque_pointee && (!has_size || !has_align)) {
             reflection_error(&c, "reflection: buffer %s has incomplete type size or address space", name);
             goto fail;
          }
@@ -745,11 +754,11 @@ air_stage_reflection(void *mem_ctx, const struct air_module *module,
          }
          arg.type = addrspace == 3 ? 1 : 0;
          arg.constant_buffer = addrspace == 2;
-         if (is_void && (!has_size || !has_align)) {
+         if (opaque_pointee) {
             struct rwa_reflection_type *vt = rzalloc(out, struct rwa_reflection_type);
             *vt = (struct rwa_reflection_type) {
                .data_type = 0, .data_size = 0, .alignment = alignment ? alignment : 1,
-               .name = ralloc_strdup(out, "void"),
+               .name = ralloc_strdup(out, is_void ? "void" : type_name),
             };
             arg.buffer_type = vt;
          } else {

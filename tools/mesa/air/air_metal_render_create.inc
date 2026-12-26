@@ -944,6 +944,12 @@ fail:
    return NULL;
 }
 
+unsigned
+rwa_render_fbfetch_targets(const struct rwa_render *render)
+{
+   return render ? render->finfo.fbfetch_targets : 0u;
+}
+
 void
 rwa_render_destroy(struct rwa_render *render)
 {

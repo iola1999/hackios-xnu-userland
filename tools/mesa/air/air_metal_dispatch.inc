@@ -95,17 +95,22 @@ dispatch_grid(struct rwa_compute *compute, const struct rwa_bindings *bindings,
       unsigned ib_h = (ib_dim && ib_dim[1]) ? ib_dim[1] : group_size[1];
       ib_bytes = ALIGN_POT(ib_w * ib_h * compute->info.imageblock_data_size, 16);
    }
-   unsigned var_shared = ib_bytes + (compute->dynamic_threadgroup ? threadgroup_bytes : 0);
-   if (!device->software && compute->caps.static_shared_bytes + var_shared > 32768) {
+   unsigned dyn_tg_bytes =
+      compute->dynamic_threadgroup ? ALIGN_POT(threadgroup_bytes, 4) : 0;
+   unsigned var_shared = ib_bytes + dyn_tg_bytes;
+   unsigned static_shared = ALIGN_POT(compute->caps.static_shared_bytes, 4);
+   if (!device->software && static_shared + var_shared > 32768) {
       say(why, why_size, "%s asks for %u bytes of shared/imageblock memory and this GPU takes at most 32768",
-          name, compute->caps.static_shared_bytes + var_shared);
+          name, static_shared + var_shared);
       return -1;
    }
+   unsigned dyn_tg_base = ALIGN_POT(compute->caps.static_shared_bytes, 16) + ib_bytes;
 
    struct rwa_yuv_key yuv;
    if (!yuv_key_for(&compute->info, bindings, table, table_count, &yuv, why, why_size))
       return -1;
-   void *cso = compute_state_for_ib(compute, group_size, &yuv, ib_dim, split, why, why_size);
+   void *cso = compute_state_for_ib(compute, group_size, &yuv, ib_dim, dyn_tg_base, dyn_tg_bytes,
+                                    split, why, why_size);
    if (!cso)
       return -1;
    /* Re-check threadgroup limit for unsplit CSOs once a deferred CSO materializes with

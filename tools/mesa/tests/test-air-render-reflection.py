@@ -40,20 +40,25 @@ static void *rzalloc_bytes(const void *ctx, size_t sz) { (void)ctx; return callo
 #define rzalloc_array(ctx, type, n) ((type *)rzalloc_bytes((ctx), sizeof(type) * (size_t)(n)))
 #define reralloc(ctx, ptr, type, n) ((void)(ctx), (type *)realloc((ptr), sizeof(type) * (size_t)(n)))
 static char *ralloc_strdup(void *ctx, const char *s) { (void)ctx; return s ? strdup(s) : NULL; }
+static void ralloc_free(void *p) { free(p); }
 
 enum air_md_kind { AIR_MD_STRING, AIR_MD_VALUE, AIR_MD_NODE };
 enum air_type_kind {
    AIR_TYPE_FLOAT, AIR_TYPE_HALF, AIR_TYPE_INT,
-   AIR_TYPE_VECTOR, AIR_TYPE_ARRAY, AIR_TYPE_STRUCT,
+   AIR_TYPE_VECTOR, AIR_TYPE_ARRAY, AIR_TYPE_STRUCT, AIR_TYPE_POINTER,
 };
 struct air_type {
    enum air_type_kind kind;
    unsigned bits;
    unsigned count;
+   unsigned addrspace;
    const struct air_type *elem;
    unsigned num_members;
    const struct air_type *const *members;
 };
+struct air_arg { const struct air_type *type; };
+struct air_function { unsigned num_args; const struct air_arg *args; };
+struct air_module { int dummy; };
 struct air_value { uint64_t u; };
 struct air_md {
    enum air_md_kind kind;
@@ -122,6 +127,19 @@ __SCALAR_FUNCS__
 __REFLECT_TEXTURE__
 __IS_BUILTIN__
 __REFLECT_STRUCT_FROM_MD__
+static struct rwa_reflection_type *
+reflect_type(struct reflection_ctx *c, const struct air_type *type, const char *name,
+             const struct air_md *members, unsigned size, unsigned alignment, unsigned depth)
+{
+   (void)type; (void)members; (void)depth;
+   struct rwa_reflection_type *rt = rzalloc(c->mem_ctx, struct rwa_reflection_type);
+   rt->data_type = 3;
+   rt->data_size = size;
+   rt->alignment = alignment ? alignment : 1;
+   rt->name = ralloc_strdup(c->mem_ctx, name);
+   return rt;
+}
+__AIR_STAGE_REFLECTION__
 __CLONE_FUNCS__
 
 struct air_shader_info {
@@ -344,6 +362,56 @@ main(void)
    assert(rwa_render_get_reflection(&r_err, &out, why, sizeof(why)) == -1);
    assert(strstr(why, "unsupported") != NULL);
 
+   /* 5. air_stage_reflection accepts VFX/Metal opaque pointees (addrspace 1/2, no size/align)
+    *    and rejects addrspace 3 non-void without size/align or malformed struct metadata. */
+   {
+      struct air_module mod = { 0 };
+      const struct air_type t_opaque_elem = { .kind = AIR_TYPE_STRUCT };
+      const struct air_type t_ptr_const = { .kind = AIR_TYPE_POINTER, .addrspace = 2, .elem = &t_opaque_elem };
+      const struct air_type t_ptr_dev = { .kind = AIR_TYPE_POINTER, .addrspace = 1, .elem = &t_opaque_elem };
+      const struct air_type t_ptr_tg = { .kind = AIR_TYPE_POINTER, .addrspace = 3, .elem = &t_opaque_elem };
+      const struct air_md s_aname = { .kind = AIR_MD_STRING, .str = "air.arg_name" };
+      const struct air_md s_rrm = { .kind = AIR_MD_STRING, .str = "rrm" };
+      const struct air_md s_rrm_t = { .kind = AIR_MD_STRING, .str = "metal::rasterization_rate_map_data" };
+      const struct air_md s_dev = { .kind = AIR_MD_STRING, .str = "opaqueDev" };
+      const struct air_md s_dev_t = { .kind = AIR_MD_STRING, .str = "VFXOpaqueState" };
+      const struct air_md s_tg = { .kind = AIR_MD_STRING, .str = "badTG" };
+      const struct air_md *p0_ops[] = { &m0, &s_buf, &s_loc, &m0, &m1, &s_read, &s_as, &m2, &s_atn, &s_rrm_t, &s_aname, &s_rrm };
+      const struct air_md *p1_ops[] = { &m1, &s_buf, &s_loc, &m1, &m1, &s_rw, &s_as, &m1, &s_atn, &s_dev_t, &s_aname, &s_dev };
+      const struct air_md n_p0 = { .kind = AIR_MD_NODE, .num_ops = ARRAY_SIZE(p0_ops), .ops = p0_ops };
+      const struct air_md n_p1 = { .kind = AIR_MD_NODE, .num_ops = ARRAY_SIZE(p1_ops), .ops = p1_ops };
+      const struct air_md *in_ok_ops[] = { &n_p0, &n_p1 };
+      const struct air_md in_ok = { .kind = AIR_MD_NODE, .num_ops = 2, .ops = in_ok_ops };
+      const struct air_arg ok_args[2] = { { .type = &t_ptr_const }, { .type = &t_ptr_dev } };
+      struct air_function fn_ok = { .num_args = 2, .args = ok_args };
+      const char *err = NULL;
+      struct rwa_compute_reflection *sr = air_stage_reflection(NULL, &mod, &fn_ok, &in_ok, &err);
+      assert(sr != NULL && err == NULL && sr->argument_count == 2);
+      assert(sr->arguments[0].type == 0 && sr->arguments[0].constant_buffer == 1);
+      assert(sr->arguments[0].buffer_type != NULL && sr->arguments[0].buffer_type->data_type == 0 &&
+             sr->arguments[0].buffer_type->data_size == 0 && sr->arguments[0].buffer_type->alignment == 1 &&
+             !strcmp(sr->arguments[0].buffer_type->name, "metal::rasterization_rate_map_data"));
+      assert(sr->arguments[1].type == 0 && sr->arguments[1].constant_buffer == 0);
+      assert(sr->arguments[1].buffer_type != NULL && sr->arguments[1].buffer_type->data_type == 0 &&
+             sr->arguments[1].buffer_type->data_size == 0 && sr->arguments[1].buffer_type->alignment == 1 &&
+             !strcmp(sr->arguments[1].buffer_type->name, "VFXOpaqueState"));
+      free_refl(sr);
+
+      /* addrspace 3 non-void without size/align must fail */
+      const struct air_value v3 = { 3 };
+      const struct air_md m3 = { .kind = AIR_MD_VALUE, .value = &v3 };
+      const struct air_md *tg_ops[] = { &m0, &s_buf, &s_loc, &m0, &m1, &s_rw, &s_as, &m3, &s_atn, &s_dev_t, &s_aname, &s_tg };
+      const struct air_md n_tg = { .kind = AIR_MD_NODE, .num_ops = ARRAY_SIZE(tg_ops), .ops = tg_ops };
+      const struct air_md *in_tg_ops[] = { &n_tg };
+      const struct air_md in_tg = { .kind = AIR_MD_NODE, .num_ops = 1, .ops = in_tg_ops };
+      const struct air_arg tg_args[1] = { { .type = &t_ptr_tg } };
+      struct air_function fn_tg = { .num_args = 1, .args = tg_args };
+      err = NULL;
+      assert(air_stage_reflection(NULL, &mod, &fn_tg, &in_tg, &err) == NULL);
+      assert(err != NULL);
+      free((void *)err);
+   }
+
    free_refl(cloned);
    printf("test-air-render-reflection: PASS\n");
    return 0;
@@ -372,6 +440,11 @@ def main() -> int:
         "static struct rwa_reflection_type *\nreflect_struct_from_md(struct reflection_ctx *c, const char *name,\n                       const struct air_md *members, unsigned size,\n                       unsigned alignment, unsigned base_id, unsigned depth)\n{",
         "\nstruct rwa_compute_reflection *\nair_stage_reflection(",
     )
+    air_stage_refl = cut_between(
+        AIR_REFL_C,
+        "struct rwa_compute_reflection *\nair_stage_reflection(",
+        "\nstruct rwa_compute_reflection *\nair_compute_reflection(",
+    )
     clone_funcs = AIR_REFL_C.read_text()[
         AIR_REFL_C.read_text().index("static struct rwa_reflection_type *\nclone_reflection_type("):
     ]
@@ -384,6 +457,7 @@ def main() -> int:
         .replace("__REFLECT_TEXTURE__", reflect_texture)
         .replace("__IS_BUILTIN__", is_builtin)
         .replace("__REFLECT_STRUCT_FROM_MD__", reflect_struct_from_md)
+        .replace("__AIR_STAGE_REFLECTION__", air_stage_refl)
         .replace("__CLONE_FUNCS__", clone_funcs)
         .replace("__RENDER_GET_REFLECTION__", render_get_refl)
     )

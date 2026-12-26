@@ -22,6 +22,23 @@ resolve_blit(struct pipe_context *pipe, struct pipe_resource *from, unsigned fro
    });
 }
 
+/* OpenGL ES MSAA renderbuffers are frequently RGBA8 while the CAEAGLLayer IOSurface drawable
+ * is BGRA8 (or sRGB equivalents). Gallium's pipe->blit handles RGBA<->BGRA channel swizzle
+ * during resolve natively; reject mismatched channel layouts or precisions loudly. */
+static bool
+resolve_formats_compatible(enum pipe_format src, enum pipe_format dst)
+{
+   if (src == dst)
+      return true;
+   if ((src == PIPE_FORMAT_R8G8B8A8_UNORM && dst == PIPE_FORMAT_B8G8R8A8_UNORM) ||
+       (src == PIPE_FORMAT_B8G8R8A8_UNORM && dst == PIPE_FORMAT_R8G8B8A8_UNORM))
+      return true;
+   if ((src == PIPE_FORMAT_R8G8B8A8_SRGB && dst == PIPE_FORMAT_B8G8R8A8_SRGB) ||
+       (src == PIPE_FORMAT_B8G8R8A8_SRGB && dst == PIPE_FORMAT_R8G8B8A8_SRGB))
+      return true;
+   return false;
+}
+
 static int
 resolve_color_attachments(struct pipe_context *pipe, const struct rwa_draw *draw,
                           unsigned color_flipped_mask, char *why, size_t why_size)
@@ -36,18 +53,20 @@ resolve_color_attachments(struct pipe_context *pipe, const struct rwa_draw *draw
       /* CoreAnimation names a resolve texture on passes whose attachment is NOT
        * multisampled -- measured: 354 times in one 420 s run, all of them with
        * storeAction 2 on a one-sample target. The driver records those as an end-of-pass
-       * copy and does not pass them here. A descriptor resolve without yInvert that does
-       * reach this helper is still skipped; explicit SPI resolves and y-inverted resolves
-       * are executed below. */
+       * copy and does not pass them here. A descriptor resolve without yInvert and with
+       * identical format that does reach this helper is still skipped; explicit SPI
+       * resolves, cross-format RGBA<->BGRA resolves, and y-inverted resolves execute below. */
       bool yinvert = (draw->resolve_yinvert_mask & (1u << i)) != 0;
       bool color_flipped = yinvert && (color_flipped_mask & (1u << i)) != 0;
-      if (from->nr_samples <= 1 && !yinvert)
+      enum pipe_format src_fmt = texture_format(draw->color[i]);
+      enum pipe_format dst_fmt = texture_format(into);
+      if (from->nr_samples <= 1 && !yinvert && src_fmt == dst_fmt)
          continue;
       unsigned width = draw->color[i]->shape.width;
       unsigned height = draw->color[i]->shape.height;
       if (into->res->nr_samples > 1 || into->shape.width != width ||
           into->shape.height != height ||
-          texture_format(into) != texture_format(draw->color[i])) {
+          !resolve_formats_compatible(src_fmt, dst_fmt)) {
          say(why, why_size, "the resolve texture of colour attachment %u is %ux%u of "
                             "format %u with %u samples, and the attachment is %ux%u "
                             "of format %u with %u", i, into->shape.width,
@@ -137,6 +156,84 @@ clear_bound_attachments(struct pipe_context *pipe, const struct rwa_draw *draw)
       pipe->clear(pipe, depth_stencil_mask, 0xf, 0xff, NULL, &unused,
                   draw->clear_depth ? (double)*draw->clear_depth : 0.0,
                   draw->clear_stencil ? *draw->clear_stencil & 0xff : 0);
+}
+
+/* Zero-fill MTLLoadActionDontCare color attachments that a fragment shader reads in place via
+ * framebuffer fetch ([[color(n)]]), keeping unread DontCare attachments unallocated in GMEM. */
+static void
+clear_fbfetch_dontcare_attachments(struct pipe_context *pipe, const struct rwa_draw *draw,
+                                   unsigned mask)
+{
+   for (unsigned i = 0; mask && i < draw->color_count && i < RWA_MAX_COLOR_ATTACHMENTS; i++) {
+      if (!(mask & (1u << i)))
+         continue;
+      struct rwa_texture *target = draw->color[i];
+      if (!target)
+         continue;
+      union pipe_color_union clear = { 0 };
+      if (rgb2p_full(target->shape.pixel_format)) {
+         clear.f[3] = 1.0f;
+      } else if (rgb2p_format(target->shape.pixel_format)) {
+         for (unsigned c = 0; c < 3; c++)
+            clear.ui[c] = rgb2p_clear_code(target->shape.pixel_format, 0.0f);
+         clear.ui[3] = 1;
+      }
+      pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, 0xfu << (i * 4), 0xff, NULL, &clear, 0.0, 0);
+   }
+}
+
+/* Copy the stencil aspect between two stencil-capable textures (for example separate
+ * Depth32Float and Stencil8 attachments backed by PIPE_FORMAT_Z32_FLOAT_S8X24_UINT). */
+int
+rwa_texture_copy_stencil(struct rwa_texture *src, struct rwa_texture *dst,
+                         char *why, size_t why_size)
+{
+   if (!src || !dst) {
+      say(why, why_size, "stencil copy requires source and destination textures");
+      return -1;
+   }
+   if (src->device != dst->device) {
+      say(why, why_size, "stencil copy textures belong to different devices");
+      return -1;
+   }
+   struct rwa_device *device = src->device;
+   RWA_LOCKED;
+   rwa_deferred_drain_locked(device);
+   if (!texture_require_backing(src, "stencil copy source", why, why_size) ||
+       !texture_require_backing(dst, "stencil copy destination", why, why_size))
+      return -1;
+   if (!format_has_stencil(src->res->format) || !format_has_stencil(dst->res->format)) {
+      say(why, why_size, "stencil copy requires stencil-capable formats (%s -> %s)",
+          src->format_name ? src->format_name : "?",
+          dst->format_name ? dst->format_name : "?");
+      return -1;
+   }
+   unsigned src_samples = src->res->nr_samples > 1 ? src->res->nr_samples : 1;
+   unsigned dst_samples = dst->res->nr_samples > 1 ? dst->res->nr_samples : 1;
+   if (src_samples != dst_samples) {
+      say(why, why_size, "stencil copy sample count mismatch (%u -> %u)",
+          src_samples, dst_samples);
+      return -1;
+   }
+   unsigned width = MIN2(src->shape.width, dst->shape.width);
+   unsigned height = MIN2(src->shape.height, dst->shape.height);
+   if (width == 0 || height == 0)
+      return 0;
+   if (src->res == dst->res && src->first_level == dst->first_level &&
+       src->first_layer == dst->first_layer)
+      return 0;
+   device->pipe->blit(device->pipe, &(struct pipe_blit_info){
+      .src = { .resource = src->res, .level = src->first_level, .format = src->res->format,
+               .box = { .x = 0, .y = 0, .z = (int)src->first_layer,
+                        .width = (int)width, .height = (int)height, .depth = 1 } },
+      .dst = { .resource = dst->res, .level = dst->first_level, .format = dst->res->format,
+               .box = { .x = 0, .y = 0, .z = (int)dst->first_layer,
+                        .width = (int)width, .height = (int)height, .depth = 1 } },
+      .mask = PIPE_MASK_S,
+      .filter = PIPE_TEX_FILTER_NEAREST,
+   });
+   texture_written(dst);
+   return 0;
 }
 
 int

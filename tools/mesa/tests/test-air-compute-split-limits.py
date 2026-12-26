@@ -95,6 +95,9 @@ int rwa_dispatch_threadgroup(struct rwa_compute *compute, const struct rwa_bindi
 
 static int g_launches = 0;
 static unsigned g_last_block[3] = { 0, 0, 0 };
+static unsigned g_last_dyn_base = 0;
+static unsigned g_last_dyn_bytes = 0;
+static unsigned g_last_var_shared = 0;
 static unsigned g_fake_split_max = 512;
 static int g_fake_cso = 1;
 
@@ -164,9 +167,12 @@ unbind_stage(struct rwa_device *d, unsigned stage, const struct rwa_bound *b)
 static void *
 compute_state_for_ib(struct rwa_compute *compute, const unsigned block[3],
                      const struct rwa_yuv_key *yuv, const unsigned ib_dim[2],
+                     unsigned dyn_tg_base, unsigned dyn_tg_bytes,
                      const struct rwa_grid_split *split, char *why, size_t why_size)
 {
    (void)yuv; (void)ib_dim;
+   g_last_dyn_base = dyn_tg_base;
+   g_last_dyn_bytes = dyn_tg_bytes;
    unsigned threads = block[0] * block[1] * block[2];
    if (split) {
       if (threads > g_fake_split_max) {
@@ -190,6 +196,7 @@ stub_launch_grid(struct pipe_context *p, const struct pipe_grid_info *grid)
    g_last_block[0] = grid->block[0];
    g_last_block[1] = grid->block[1];
    g_last_block[2] = grid->block[2];
+   g_last_var_shared = grid->variable_shared_mem;
 }
 
 #include "air_metal_dispatch.inc"
@@ -248,7 +255,23 @@ main(void)
    assert(strstr(why, "at most 1024") != NULL);
    assert(g_launches == 1);
 
-   puts("PASS: test-air-compute-split-limits (4/4 cases)");
+   /* 5. Dynamic threadgroup memory aligns static base to 16 B, rounds bytes to 4 B, and enforces 32 KiB. */
+   struct rwa_compute dyn_cs = {
+      .device = &dev,
+      .info = { .entry_point = "dyn_tg_kernel", .imageblock_data_size = 0 },
+      .caps = { .max_threads_per_group = 256, .static_shared_bytes = 20 },
+      .dynamic_threadgroup = true,
+   };
+   unsigned g16[3] = { 16, 16, 1 };
+   assert(rwa_dispatch_threadgroup(&dyn_cs, NULL, NULL, 0, grid, g16, 13, why, sizeof(why)) == 0);
+   assert(g_launches == 2 && g_last_dyn_base == 32 && g_last_dyn_bytes == 16 &&
+          g_last_var_shared == 16);
+   why[0] = 0;
+   assert(rwa_dispatch_threadgroup(&dyn_cs, NULL, NULL, 0, grid, g16, 32768, why, sizeof(why)) != 0);
+   assert(strstr(why, "at most 32768") != NULL);
+   assert(g_launches == 2);
+
+   puts("PASS: test-air-compute-split-limits (5/5 cases)");
    return 0;
 }
 """

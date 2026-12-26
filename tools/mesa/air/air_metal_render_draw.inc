@@ -855,7 +855,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       goto unbind;
    draw_phase_add(2, mark);
    mark = draw_mark();
+   unsigned fbfetch_zero =
+      rwa_fbfetch_dontcare_mask(draw->color_count, draw->discard, draw->clear_color != NULL,
+                                render->finfo.fbfetch_targets) & ~redirect_mask;
    clear_bound_attachments(pipe, draw);
+   if (fbfetch_zero)
+      clear_fbfetch_dontcare_attachments(pipe, draw, fbfetch_zero);
    draw_phase_add(3, mark);
    mark = draw_mark();
    {
@@ -899,8 +904,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          uint64_t call_began = draw_mark(), call_took;
          /* The pass's first draw: what MTLLoadActionDontCare attachments held is not wanted.
           * CoreAnimation's full-screen pass has an RGBA16Float one, 25 MB that every frame read back
-          * into GMEM. (Not a redirected one: its scratch target was filled for this draw.) */
-         unsigned undefined = device->software ? 0 : draw->discard & 0xffu & ~redirect_mask;
+          * into GMEM. (Not a redirected one, and not one just zero-cleared for framebuffer fetch.) */
+         unsigned undefined = device->software ? 0 : draw->discard & 0xffu & ~redirect_mask & ~fbfetch_zero;
          if (undefined)
             fd_cbufs_undefined(pipe, undefined);
          pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);

@@ -818,6 +818,9 @@ struct rwa_draw {
 int rwa_render_clear(struct rwa_device *, const struct rwa_draw *, char *, size_t);
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 		    char *why, size_t why_size);
+unsigned rwa_render_fbfetch_targets(const struct rwa_render *render);
+int rwa_texture_copy_stencil(struct rwa_texture *src, struct rwa_texture *dst,
+			     char *why, size_t why_size);
 
 /* A texture over a buffer the caller holds (-newTextureWithDescriptor:offset:bytesPerRow:), 2D with
  * one level and one sample. Its bytes are copied from the buffer when it is made and at every

@@ -1,5 +1,7 @@
 /* AIR entry selection and common NIR finalization. Included by air_to_nir.c. */
 
+#include "air_zero_shared.h"
+
 static bool
 reads_threadgroup(nir_shader *nir)
 {
@@ -630,6 +632,17 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
    }
    /* ir3 has no floating-point atomics (and turnip offers none): it lowers only 64-bit ones itself. */
    NIR_PASS(_, c.nir, nir_lower_atomics, atomic_is_native);
+   /* Metal guarantees threadgroup memory reads zero before written. Prepend a parallel
+    * workgroup zero-fill loop + barrier for static threadgroup allocations on compute kernels. */
+   if (stage == MESA_SHADER_COMPUTE && !wrap && c.shared_size > 0) {
+      unsigned zero_bytes = ALIGN_POT(c.shared_size, 4);
+      c.nir->info.shared_size = MAX2(c.nir->info.shared_size, zero_bytes);
+      c.info->threadgroup_bytes = MAX2(c.info->threadgroup_bytes, zero_bytes);
+      if (air_nir_zero_shared_mem(c.nir, 0, zero_bytes)) {
+         NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, c.nir, nir_opt_dce);
+      }
+   }
    mark_unused_direct_resources(c.nir, c.info);
    nir_index_ssa_defs(nir_shader_get_entrypoint(c.nir));
    c.info->group_free = stage == MESA_SHADER_COMPUTE && !c.shared_size &&

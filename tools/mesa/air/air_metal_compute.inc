@@ -6,6 +6,7 @@
 
 static void *compute_state_for_ib(struct rwa_compute *compute, const unsigned block[3],
                                   const struct rwa_yuv_key *yuv, const unsigned ib_dim[2],
+                                  unsigned dyn_tg_base, unsigned dyn_tg_bytes,
                                   const struct rwa_grid_split *split, char *why, size_t why_size);
 static void *compute_compile_variable_cso(struct rwa_compute *compute,
                                           const struct rwa_yuv_key *yuv,
@@ -16,7 +17,7 @@ static void *
 compute_state_for(struct rwa_compute *compute, const unsigned block[3],
                   const struct rwa_yuv_key *yuv, char *why, size_t why_size)
 {
-   return compute_state_for_ib(compute, block, yuv, NULL, NULL, why, why_size);
+   return compute_state_for_ib(compute, block, yuv, NULL, 0, 0, NULL, why, why_size);
 }
 
 static struct rwa_compute *
@@ -255,6 +256,8 @@ rwa_compute_materialize(struct rwa_compute *compute, struct rwa_compute_info *in
          compute->yuv = yuv;
          compute->cso_ib_dim[0] = 0;
          compute->cso_ib_dim[1] = 0;
+         compute->cso_dyn_tg_base = 0;
+         compute->cso_dyn_tg_bytes = 0;
       } else {
          dup_cso = cso;
       }
@@ -444,6 +447,7 @@ compute_compile_variable_cso(struct rwa_compute *compute, const struct rwa_yuv_k
 static void *
 compute_state_for_ib(struct rwa_compute *compute, const unsigned block[3],
                      const struct rwa_yuv_key *yuv, const unsigned ib_dim[2],
+                     unsigned dyn_tg_base, unsigned dyn_tg_bytes,
                      const struct rwa_grid_split *split, char *why, size_t why_size)
 {
    struct rwa_device *device = compute->device;
@@ -461,11 +465,15 @@ compute_state_for_ib(struct rwa_compute *compute, const unsigned block[3],
          eff_ib[1] = h;
       }
    }
+   unsigned eff_dyn_bytes =
+      (compute->dynamic_threadgroup && dyn_tg_bytes > 0) ? ALIGN_POT(dyn_tg_bytes, 4) : 0;
+   unsigned eff_dyn_base = eff_dyn_bytes ? dyn_tg_base : 0;
 
    /* (the variable state first: what its registers let in decides whether this threadgroup
     * needs a state of its own) */
    if (!device->software && block && !compute->variable_max &&
-       !compute_state_for_ib(compute, NULL, yuv, ib_dim, NULL, why, why_size))
+       !compute_state_for_ib(compute, NULL, yuv, ib_dim, eff_dyn_base, eff_dyn_bytes, NULL, why,
+                             why_size))
       return NULL;
 
    if (split) {
@@ -474,6 +482,8 @@ compute_state_for_ib(struct rwa_compute *compute, const unsigned block[3],
              memcmp(&compute->split_states[i].split, split, sizeof(*split)) == 0 &&
              memcmp(compute->split_states[i].block, block, sizeof(compute->split_states[i].block)) == 0 &&
              compute->split_states[i].ib_dim[0] == eff_ib[0] && compute->split_states[i].ib_dim[1] == eff_ib[1] &&
+             compute->split_states[i].dyn_tg_base == eff_dyn_base &&
+             compute->split_states[i].dyn_tg_bytes == eff_dyn_bytes &&
              memcmp(&compute->split_states[i].yuv, yuv, sizeof(*yuv)) == 0)
             return compute->split_states[i].cso;
    }
@@ -484,6 +494,7 @@ compute_state_for_ib(struct rwa_compute *compute, const unsigned block[3],
 
    if (!split && compute->cso && memcmp(&compute->yuv, yuv, sizeof(*yuv)) == 0 &&
        compute->cso_ib_dim[0] == eff_ib[0] && compute->cso_ib_dim[1] == eff_ib[1] &&
+       compute->cso_dyn_tg_base == eff_dyn_base && compute->cso_dyn_tg_bytes == eff_dyn_bytes &&
        compute->cso_fixed == fixed &&
        (!fixed ||
         (compute->cso_block[0] == block[0] && compute->cso_block[1] == block[1] &&
@@ -543,6 +554,10 @@ compute_state_for_ib(struct rwa_compute *compute, const unsigned block[3],
       cs->info.workgroup_size_variable = false;
    }
 
+   if (eff_dyn_bytes > 0 && air_nir_zero_shared_mem(cs, eff_dyn_base, eff_dyn_bytes)) {
+      NIR_PASS(_, cs, nir_lower_vars_to_ssa);
+      NIR_PASS(_, cs, nir_opt_dce);
+   }
    if (!lower_yuv(cs, yuv, why, why_size) ||
        !lower_rgb2p_samples(cs, &compute->info, yuv, why, why_size) ||
        !lower_half_for_backend(cs, device, &compute->info, why, why_size)) {
@@ -611,6 +626,8 @@ compute_state_for_ib(struct rwa_compute *compute, const unsigned block[3],
       memcpy(compute->split_states[i].block, block, sizeof(compute->split_states[i].block));
       compute->split_states[i].ib_dim[0] = eff_ib[0];
       compute->split_states[i].ib_dim[1] = eff_ib[1];
+      compute->split_states[i].dyn_tg_base = eff_dyn_base;
+      compute->split_states[i].dyn_tg_bytes = eff_dyn_bytes;
       compute->split_states[i].yuv = *yuv;
       return cso;
    }
@@ -619,6 +636,8 @@ compute_state_for_ib(struct rwa_compute *compute, const unsigned block[3],
    compute->yuv = *yuv;
    compute->cso_ib_dim[0] = eff_ib[0];
    compute->cso_ib_dim[1] = eff_ib[1];
+   compute->cso_dyn_tg_base = eff_dyn_base;
+   compute->cso_dyn_tg_bytes = eff_dyn_bytes;
    if (fixed) {
       compute->cso_block[0] = block[0];
       compute->cso_block[1] = block[1];
