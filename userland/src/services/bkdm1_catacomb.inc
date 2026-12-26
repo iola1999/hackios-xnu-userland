@@ -16,6 +16,8 @@
 	_sysLoginEnabled = 1;
 	_sysUnlockLifetime = 30;
 	_catacombUUID = [NSUUID UUID];
+	_hasPersistedCatacombUUID = NO;
+	memset(_persistedCatacombUUID, 0, sizeof(_persistedCatacombUUID));
 
 	NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:@BKDM1_PROTECTED_CFG_PLIST];
 	if (![dict isKindOfClass:[NSDictionary class]]) {
@@ -36,6 +38,8 @@
 		NSUUID *u = [[NSUUID alloc] initWithUUIDString:uuidStr];
 		if (u != nil) {
 			_catacombUUID = u;
+			[_catacombUUID getUUIDBytes:_persistedCatacombUUID];
+			_hasPersistedCatacombUUID = YES;
 		}
 	}
 }
@@ -54,8 +58,25 @@
 		@"sysLifetime": @(_sysUnlockLifetime),
 		@"catacombUUID": _catacombUUID.UUIDString ?: @"",
 	};
-	[dict writeToFile:@BKDM1_PROTECTED_CFG_PLIST atomically:YES];
-	chmod(BKDM1_PROTECTED_CFG_PLIST, 0600);
+	if ([dict writeToFile:@BKDM1_PROTECTED_CFG_PLIST atomically:YES]) {
+		chmod(BKDM1_PROTECTED_CFG_PLIST, 0600);
+		if (_catacombUUID != nil) {
+			[_catacombUUID getUUIDBytes:_persistedCatacombUUID];
+			_hasPersistedCatacombUUID = YES;
+		}
+	}
+}
+
+- (void)syncPersistedCatacombUUIDIfNeeded
+{
+	if (_catacombUUID == nil) {
+		return;
+	}
+	uint8_t cur[16] = { 0 };
+	[_catacombUUID getUUIDBytes:cur];
+	if (bkdm1_catacomb_uuid_needs_persist(_hasPersistedCatacombUUID, _persistedCatacombUUID, cur)) {
+		[self savePersistedConfig];
+	}
 }
 
 /* The native synchronizer can delete unmatched identities in either store.
@@ -285,6 +306,26 @@
 	return rc;
 }
 
+- (void)clearTemplateList
+{
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	[super clearTemplateList];
+	_userCatalogFlags = bkdm1_catalog_flags_on_clear(_userCatalogFlags);
+	[lock unlock];
+}
+
+- (void)clearTemplateListForUser:(uint32_t)uid
+{
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	[super clearTemplateListForUser:uid];
+	if (uid == [self currentAccountUserID]) {
+		_userCatalogFlags = bkdm1_catalog_flags_on_clear(_userCatalogFlags);
+	}
+	[lock unlock];
+}
+
 - (void)removeIdentityObject:(BiometricKitIdentity *)identity
 {
 	NSRecursiveLock *lock = [self catacombLock];
@@ -375,8 +416,60 @@
 	if (rc) {
 		return rc;
 	}
+	[self syncPersistedCatacombUUIDIfNeeded];
 	[self updateEnrollmentChangedNotification:YES];
 	return 0;
+}
+
+- (int)rollbackCommittedEnrollmentUUID:(NSUUID *)uuid forUser:(uint32_t)uid
+{
+	if (_catalogStartupError) {
+		return _catalogStartupError;
+	}
+	if (uuid == nil || uid != [self currentAccountUserID]) {
+		return EINVAL;
+	}
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	struct annibale_fp_list list = { 0 };
+	int rc = ioctl(_devFd, ANNIBALE_FP_IOC_LIST, &list) == 0 ? 0 : (errno ?: EIO);
+	if (rc == 0) {
+		NSArray *existing = [super identitiesOfUser:uid];
+		if (existing.count > kBKPolicyMaxIdentities || list.count > kBKPolicyMaxIdentities) {
+			rc = ESTALE;
+		} else {
+			uint8_t freshBytes[16] = { 0 };
+			[uuid getUUIDBytes:freshBytes];
+			struct bkdm1_policy_ident local[kBKPolicyMaxIdentities];
+			struct bkdm1_policy_ident driver[kBKPolicyMaxIdentities];
+			memset(local, 0, sizeof(local));
+			memset(driver, 0, sizeof(driver));
+			size_t localCount = 0;
+			for (BiometricKitIdentity *obj in existing) {
+				local[localCount].uid = obj.userID;
+				[obj.uuid getUUIDBytes:local[localCount].uuid];
+				localCount++;
+			}
+			for (uint32_t i = 0; i < list.count; i++) {
+				driver[i].uid = list.items[i].uid;
+				memcpy(driver[i].uuid, list.items[i].uuid, 16u);
+			}
+			if (!bkdm1_enroll_rollback_authorized(uid, freshBytes, local, localCount, driver, list.count)) {
+				BK_TRACE("enroll.rollback.refused local=%zu driver=%u", localCount, list.count);
+				rc = ESTALE;
+			} else {
+				struct annibale_fp_delete_req req;
+				memset(&req, 0, sizeof(req));
+				req.mode = ANNIBALE_FP_DELETE_BY_UUID;
+				req.uid = uid;
+				memcpy(req.uuid, freshBytes, sizeof(req.uuid));
+				rc = ioctl(_devFd, ANNIBALE_FP_IOC_DELETE, &req) == 0 ? 0 : (errno ?: EIO);
+				BK_TRACE("enroll.rollback errno=%d", rc);
+			}
+		}
+	}
+	[lock unlock];
+	return rc;
 }
 
 - (int)performGetCatacombGroupStateCommand:(NSMutableData *)buf
@@ -427,6 +520,7 @@
 		NSUUID *u = [[NSUUID alloc] initWithUUIDBytes:data.bytes];
 		if (u != nil) {
 			_catacombUUID = u;
+			[self syncPersistedCatacombUUIDIfNeeded];
 		}
 	}
 	return 0;

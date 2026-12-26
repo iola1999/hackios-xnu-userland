@@ -34,37 +34,32 @@ enum {
 	kBKStatusEnrollProgressBase = 100u,
 };
 
+#include "bkdm1_policy.h"
+
 /* 23G90 BKDevice converts the device mask to a separate client enum. A zero
  * mask reports an expired biometric session, including on a failed query. */
 enum {
-	kBKSessionUnavailable       = 0u,
-	kBKLockoutBioLockout        = 4u,
-	kBKSessionAvailable         = 8u,
-	kBKLockoutBeforeFirstUnlock = 16u,
+	kBKSessionUnavailable       = kBKSKSStateUnavailable,
+	kBKLockoutPasscodeLockout   = kBKSKSStatePasscodeLockout,
+	kBKLockoutBioLockout        = kBKSKSStateBioLockout,
+	kBKSessionAvailable         = kBKSKSStateUnlockAvailable,
+	kBKLockoutBeforeFirstUnlock = kBKSKSStateBeforeFirstUnlock,
+	kBKSessionApplePayAvailable = kBKSKSStateApplePayAvailable,
 };
 
 /* MiniAppleKeyStore kAKSGetLockState (selector 0x07) output flags. */
 enum {
 	kAKSSelectorGetLockState    = 0x07u,
-	kAKSFlagLocked              = 0x0001u,
-	kAKSFlagNoPin               = 0x0002u,
-	kAKSFlagBeenUnlocked        = 0x0004u,
-	kAKSFlagThreshold           = 0x0008u,
+	kAKSFlagLocked              = kBKPolicyAKSFlagLocked,
+	kAKSFlagNoPin               = kBKPolicyAKSFlagNoPin,
+	kAKSFlagBeenUnlocked        = kBKPolicyAKSFlagBeenUnlocked,
+	kAKSFlagThreshold           = kBKPolicyAKSFlagThreshold,
 };
 
 static inline uint32_t
 bkdm1_session_state(bool queried, uint32_t flags, uint64_t backoff, bool lockedOut, bool enabled)
 {
-	if (!queried || (flags & kAKSFlagNoPin) != 0) {
-		return kBKSessionUnavailable;
-	}
-	if ((flags & kAKSFlagBeenUnlocked) == 0) {
-		return kBKLockoutBeforeFirstUnlock;
-	}
-	if (lockedOut || backoff != 0 || (flags & kAKSFlagThreshold) != 0) {
-		return kBKLockoutBioLockout;
-	}
-	return enabled ? kBKSessionAvailable : kBKSessionUnavailable;
+	return bkdm1_sks_lockout_state(queried, flags, backoff, lockedOut, enabled, enabled);
 }
 
 #ifdef __OBJC__
@@ -171,6 +166,7 @@ extern os_log_t __osLogTrace;
 - (int)checkCatacombForUser:(uint32_t)uid;
 - (int)syncTemplateListForUser:(uint32_t)uid;
 - (int)loadCatacombForUser:(uint32_t)uid;
+- (void)clearTemplateList;
 - (void)clearTemplateListForUser:(uint32_t)uid;
 - (int)saveCatacombForComponents:(NSArray<CatacombComponent *> *)components;
 - (int)cacheAccessories;

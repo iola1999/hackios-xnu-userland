@@ -124,12 +124,15 @@ static void simulate_nodevis_step(struct nodevis_set *set, const uint8_t *pkt, b
 
 int main(void) {
     /* The lock screen can offer a match only after the first passcode unlock.
-     * The device mask and the client lockout enum use different encodings. */
+     * The device mask and the client lockout enum use different encodings:
+     * 0x208 sets both bit 3 (unlock) and bit 9 (Apple Pay / payment). */
     const uint32_t ready = kAKSFlagBeenUnlocked | kAKSFlagLocked;
-    assert(bkdm1_session_state(true, ready, 0, false, true) == 8u);
+    assert(bkdm1_session_state(true, ready, 0, false, true) == 0x208u);
+    assert(bkdm1_sks_lockout_state(true, ready, 0, false, true, false) == 0x008u);
+    assert(bkdm1_sks_lockout_state(true, ready, 0, false, false, true) == 0x200u);
     assert(bkdm1_session_state(true, kAKSFlagLocked, 0, false, true) == 16u);
-    assert(bkdm1_session_state(true, ready | kAKSFlagThreshold, 0, false, true) == 4u);
-    assert(bkdm1_session_state(true, ready, 30, false, true) == 4u);
+    assert(bkdm1_session_state(true, ready | kAKSFlagThreshold, 0, false, true) == 2u);
+    assert(bkdm1_session_state(true, ready, 30, false, true) == 2u);
     assert(bkdm1_session_state(true, ready, 0, true, true) == 4u);
     assert(bkdm1_session_state(false, ready, 0, false, true) == 0u);
     assert(bkdm1_session_state(true, ready | kAKSFlagNoPin, 0, false, true) == 0u);

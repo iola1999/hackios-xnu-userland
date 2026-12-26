@@ -13,7 +13,7 @@ HARNESS = r'''
 #include "annibale_fp.h"
 
 static int listError, accessoryError, saveError, deleteError, loadError;
-static unsigned deleteCalls, syncCalls;
+static unsigned deleteCalls, syncCalls, persistSaves;
 static bool readerReady, templatesAtBoot, dropOnSave;
 static unsigned notifications, writes;
 static NSMutableArray *catalog;
@@ -126,9 +126,16 @@ os_log_t __osLog, __osLogTrace;
 }
 - (int)cacheAccessories { readerReady = !accessoryError; return accessoryError; }
 - (void)addIdentityObject:(id)ident { [catalog addObject:ident]; }
+- (void)clearTemplateList { [catalog removeAllObjects]; }
 - (void)clearTemplateListForUser:(uint32_t)uid {
     for (BiometricKitIdentity *entry in [catalog copy])
         if (entry.userID == uid) [catalog removeObjectIdenticalTo:entry];
+}
+- (NSArray *)identitiesOfUser:(uint32_t)uid {
+    NSMutableArray *out = [NSMutableArray array];
+    for (BiometricKitIdentity *entry in catalog)
+        if (entry.userID == uid) [out addObject:entry];
+    return out;
 }
 - (void)removeIdentityObject:(id)ident { [catalog removeObjectIdenticalTo:ident]; }
 - (uint64_t)identitiesCount { return catalog.count; }
@@ -162,7 +169,14 @@ os_log_t __osLog, __osLogTrace;
 
 @interface TestMesa : BiometricKitXPCServerMesa @end
 @implementation TestMesa
-- (void)loadPersistedConfig {}
+- (void)loadPersistedConfig { _catacombUUID = [NSUUID UUID]; _hasPersistedCatacombUUID = NO; }
+- (void)savePersistedConfig {
+    persistSaves++;
+    if (_catacombUUID != nil) {
+        [_catacombUUID getUUIDBytes:_persistedCatacombUUID];
+        _hasPersistedCatacombUUID = YES;
+    }
+}
 - (void)registerKeybagNotifications {}
 @end
 
@@ -342,7 +356,43 @@ int main(void) { @autoreleasepool {
         [server performCancelCommand];
     });
     dispatch_sync(commands, ^{ assert(!active.count); });
-    puts("bkdm1: catalog, publication, restart, operation replacement and cancellation passed");
+
+    /* Wave 3: clearTemplateList drops Loaded so transient reload errors self-heal on checkCatacombForUser:. */
+    assert([@"master" writeToFile:@"catalog/master.cat" atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+    assert([@"user" writeToFile:@"catalog/user_000001f5.cat" atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
+    bootList.count = 1;
+    archived = @[identity];
+    [catalog removeAllObjects];
+    TestMesa *w3 = [[TestMesa alloc] initWithDeviceFD:-1];
+    assert(w3 && [w3 identitiesCount] == 1 && userState == 3);
+    [w3 clearTemplateList];
+    assert([w3 readCatacombState] == 0 && userState == 1 && !catalog.count);
+    assert([w3 checkCatacombForUser:501] == 0 && [w3 identitiesCount] == 1 && userState == 3);
+
+    /* Wave 3: rollbackCommittedEnrollmentUUID authorizes delete ONLY on exact driver == local union {fresh}. */
+    bootList.count = 2;
+    bootList.items[0].uid = 501;
+    [identity.uuid getUUIDBytes:bootList.items[0].uuid];
+    bootList.items[1].uid = 501;
+    [other.uuid getUUIDBytes:bootList.items[1].uuid];
+    unsigned delBefore = deleteCalls;
+    /* Mismatched existing identity must refuse delete. */
+    bootList.items[0].uuid[0] ^= 1;
+    assert([w3 rollbackCommittedEnrollmentUUID:other.uuid forUser:501] == ESTALE && deleteCalls == delBefore);
+    bootList.items[0].uuid[0] ^= 1;
+    /* Exact local={identity}, driver={identity, other} authorizes deleting ONLY other, restoring clean verify. */
+    assert([w3 rollbackCommittedEnrollmentUUID:other.uuid forUser:501] == 0 && deleteCalls == delBefore + 1);
+    assert(bootList.count == 1 && [w3 verifyMesaCatalog] == 0);
+
+    /* Wave 3: performLoadCatacombCommand syncs pbioc UUID to persisted config once when changed. */
+    uint8_t loadedBytes[16] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+                                0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x01 };
+    NSData *loadedData = [NSData dataWithBytes:loadedBytes length:sizeof(loadedBytes)];
+    unsigned savesBefore = persistSaves;
+    assert([w3 performLoadCatacombCommand:nil inData:loadedData] == 0 && persistSaves == savesBefore + 1);
+    assert([w3 performLoadCatacombCommand:nil inData:loadedData] == 0 && persistSaves == savesBefore + 1);
+
+    puts("bkdm1: catalog, publication, restart, operation replacement, rollback and cancellation passed");
     return 0;
 }}
 '''

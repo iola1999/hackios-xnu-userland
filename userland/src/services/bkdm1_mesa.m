@@ -113,6 +113,8 @@ bkdm1_query_aks_flags(bool *out_ok)
 	int _sysLoginEnabled;
 	int _sysUnlockLifetime;
 	NSUUID *_catacombUUID;
+	BOOL _hasPersistedCatacombUUID;
+	uint8_t _persistedCatacombUUID[16];
 	uint32_t _userCatalogFlags;
 	BOOL _loadingUserCatalog;
 	int _catalogStartupError;
@@ -274,11 +276,13 @@ bkdm1_query_aks_flags(bool *out_ok)
 		_bioFailCount = 0;
 		_bioLockedOut = NO;
 	}
-	bool enabled = _userUnlockEnabled && _sysUnlockEnabled && _sysBiometryEnabled;
-	uint32_t state = bkdm1_session_state(ok, flags, info.backoff, _bioLockedOut, enabled);
-	BK_TRACE("lock.state query=%d locked=%d firstUnlockDone=%d threshold=%d delayed=%d enabled=%d lockout=%#x",
+	bool unlockEnabled = _userUnlockEnabled && _sysUnlockEnabled && _sysBiometryEnabled;
+	bool applePayEnabled = _userApplePayEnabled && _sysBiometryEnabled;
+	uint32_t state = bkdm1_sks_lockout_state(ok, flags, info.backoff, _bioLockedOut,
+	    unlockEnabled, applePayEnabled);
+	BK_TRACE("lock.state query=%d locked=%d firstUnlockDone=%d threshold=%d delayed=%d enabled=%d pay=%d lockout=%#x",
 	    ok, !!(flags & kAKSFlagLocked), !!(flags & kAKSFlagBeenUnlocked), !!(flags & kAKSFlagThreshold),
-	    info.backoff != 0, enabled, state);
+	    info.backoff != 0, unlockEnabled, applePayEnabled, state);
 	if (outState != NULL) {
 		*outState = state;
 	}
@@ -657,6 +661,12 @@ bkdm1_query_aks_flags(bool *out_ok)
 			es.wait_finger = 0u;
 			int src = ioctl(_devFd, ANNIBALE_FP_IOC_ENROLL_STEP, &es);
 			if (atomic_load(&_activeSeq) != seq) {
+				if (src == 0 && es.done != 0 && es.committed != 0) {
+					dispatch_sync(cmdQ, ^{
+						BK_TRACE("enroll.stale source=%llu done=1 ioctl=1", (unsigned long long)seq);
+						(void)[self rollbackCommittedEnrollmentUUID:uuid forUser:uid];
+					});
+				}
 				break;
 			}
 			if (src != 0) {
@@ -718,14 +728,23 @@ bkdm1_query_aks_flags(bool *out_ok)
 					if (progress > 245u) progress = 245u;
 				}
 				uint32_t msg = kBKStatusEnrollProgressBase + progress;
-				dispatch_async(cmdQ, ^{
-					if (atomic_load(&_activeSeq) != seq) {
-						BK_TRACE("enroll.stale source=%llu done=%d", (unsigned long long)seq, isDone);
-						return;
-					}
-					if (!isDone) {
+				if (!isDone) {
+					dispatch_async(cmdQ, ^{
+						if (atomic_load(&_activeSeq) != seq) {
+							BK_TRACE("enroll.stale source=%llu done=0", (unsigned long long)seq);
+							return;
+						}
 						[self sendStatusMessage:msg toClient:client];
-					} else {
+					});
+				} else {
+					/* Firmware already committed this fresh UUID. Synchronize on cmdQ so
+					 * cancel-after-commit or publish failure can safely roll back only it. */
+					dispatch_sync(cmdQ, ^{
+						if (atomic_load(&_activeSeq) != seq) {
+							BK_TRACE("enroll.stale source=%llu done=1", (unsigned long long)seq);
+							(void)[self rollbackCommittedEnrollmentUUID:uuid forUser:uid];
+							return;
+						}
 						if (self->_currentOp == op) {
 							self->_currentOp = nil;
 						}
@@ -742,10 +761,11 @@ bkdm1_query_aks_flags(bool *out_ok)
 						ident.creationTime = [NSDate date];
 						int rc = ident ? [self publishEnrolledIdentity:ident] : ENOMEM;
 						if (rc) {
-							/* A failed save can follow a successful firmware commit. A
-							 * mismatched catalog cannot authorize a compensating delete. */
 							BK_TRACE("enroll.failed rc=%#x", rc);
 							os_log_error(__osLog, "BKDM1: enrollment catalog rc=%#x", rc);
+							if (rc != EEXIST) {
+								(void)[self rollbackCommittedEnrollmentUUID:uuid forUser:uid];
+							}
 							ident = nil;
 						} else {
 							[self sendStatusMessage:msg toClient:client];
@@ -755,9 +775,7 @@ bkdm1_query_aks_flags(bool *out_ok)
 						[client enrollResult:ident details:nil];
 						BK_TRACE("enroll.callback.sent");
 						[self switchToNextBioOperation:YES];
-					}
-				});
-				if (isDone) {
+					});
 					break;
 				}
 			} else {
@@ -987,7 +1005,7 @@ bkdm1_query_aks_flags(bool *out_ok)
 
 					uint32_t sks = 0;
 					[self performGetSKSLockStateCommand:uid outState:&sks];
-					lockedNow = !noBioLockout && ((sks & kBKLockoutBioLockout) != 0);
+					lockedNow = !noBioLockout && bkdm1_sks_is_locked_out(sks);
 					if (lockedNow) {
 						if (self->_currentOp == op) {
 							self->_currentOp = nil;
