@@ -56,6 +56,57 @@ static int mic_peak;
 static int16_t mic_rem[CODEC_MAX_DECIM - 1];
 static unsigned mic_rem_count;
 
+#define SET_REJECT_TOLD         64
+static UInt32 set_reject_told[SET_REJECT_TOLD][5];
+static unsigned set_reject_count;
+static unsigned codec_rate_reject_logged;
+static unsigned codec_source_logged;
+
+static int
+fourcc_char(UInt32 v, unsigned shift)
+{
+	unsigned c = (v >> shift) & 0xffu;
+
+	return (c >= 0x20u && c < 0x7fu) ? (int)c : '?';
+}
+
+/* Bounded first-occurrence log for SetPropertyData rejections across all HAL objects. */
+static void
+audio_log_set_rejected(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32 size, OSStatus status)
+{
+	UInt32 s = address->mSelector, c = address->mScope, e = address->mElement, st = (UInt32)status;
+	bool emit = false;
+
+	pthread_mutex_lock(&lock);
+	bool seen = false;
+	for (unsigned i = 0; i < set_reject_count; i++) {
+		if (set_reject_told[i][0] == object && set_reject_told[i][1] == s &&
+		    set_reject_told[i][2] == c && set_reject_told[i][3] == e &&
+		    set_reject_told[i][4] == st) {
+			seen = true;
+			break;
+		}
+	}
+	if (!seen && set_reject_count < SET_REJECT_TOLD) {
+		set_reject_told[set_reject_count][0] = object;
+		set_reject_told[set_reject_count][1] = s;
+		set_reject_told[set_reject_count][2] = c;
+		set_reject_told[set_reject_count][3] = e;
+		set_reject_told[set_reject_count][4] = st;
+		set_reject_count++;
+		emit = true;
+	}
+	pthread_mutex_unlock(&lock);
+	if (emit) {
+		const struct device *d = device_of(object);
+		say("annibale: audio: set rejected on object %u (%s): '%c%c%c%c' (%#x), scope '%c%c%c%c', elem %u, size %u -> %d\n",
+		    (unsigned)object, d ? CFStringGetCStringPtr(d->uid, kCFStringEncodingUTF8) : "-",
+		    fourcc_char(s, 24), fourcc_char(s, 16), fourcc_char(s, 8), fourcc_char(s, 0), (unsigned)s,
+		    fourcc_char(c, 24), fourcc_char(c, 16), fourcc_char(c, 8), fourcc_char(c, 0),
+		    (unsigned)e, (unsigned)size, (int)status);
+	}
+}
+
 static uint32_t
 device_rate_hz(const struct device *d)
 {
@@ -102,6 +153,15 @@ codec_set_rate(Float64 wanted)
 	bool changed = false;
 
 	if (next_hz == 0) {
+		pthread_mutex_lock(&lock);
+		bool log_rej = codec_rate_reject_logged < 16;
+		if (log_rej) {
+			codec_rate_reject_logged++;
+		}
+		pthread_mutex_unlock(&lock);
+		if (log_rej) {
+			say("annibale: audio: codec sample rate %.1f Hz rejected\n", wanted);
+		}
 		return kAudioDeviceUnsupportedFormatError;
 	}
 	pthread_mutex_lock(&lock);
@@ -272,9 +332,29 @@ codec_set_sources(UInt32 size, const void *data)
 		}
 	}
 	pthread_mutex_lock(&lock);
+	bool changed = codec_source_count != count || memcmp(codec_sources, wanted, size) != 0;
 	memcpy(codec_sources, wanted, size);
 	codec_source_count = count;
+	bool log_src = changed && codec_source_logged < 24;
+	if (log_src) {
+		codec_source_logged++;
+	}
 	pthread_mutex_unlock(&lock);
+	if (log_src) {
+		char list[48];
+		size_t pos = 0;
+
+		list[0] = '\0';
+		for (UInt32 i = 0; i < count && pos + 8 < sizeof(list); i++) {
+			int n = snprintf(list + pos, sizeof(list) - pos, "%s'%c%c%c%c'", i ? " " : "",
+			    fourcc_char(wanted[i], 24), fourcc_char(wanted[i], 16),
+			    fourcc_char(wanted[i], 8), fourcc_char(wanted[i], 0));
+			if (n > 0) {
+				pos += (size_t)n;
+			}
+		}
+		say("annibale: audio: codec sources set (%u): %s\n", (unsigned)count, list);
+	}
 	if (host != NULL) {
 		host->PropertiesChanged(host, OBJECT_CODEC, 1, &device_changed);
 		host->PropertiesChanged(host, OBJECT_CODEC_SOURCE, 1, &control_changed);

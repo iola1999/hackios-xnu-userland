@@ -619,6 +619,39 @@ int main(int argc, char **argv) {
         size = sizeof(cur);
         assert((*plugin)->GetPropertyData(plugin, OBJECT_CODEC, 1, &nsrt, 0, NULL, sizeof(cur), &size, &cur) == 0 && cur == 48000.0);
         stop(OBJECT_CODEC);
+    } else if (!strcmp(argv[1], "diagnostic_visibility")) {
+        /* UNKNOWN_TOLD=256 prevents late Codec/Actuator probes from being truncated after 64 entries. */
+        assert(UNKNOWN_TOLD == 256);
+        unsigned start_unknown = unknown_count;
+        for (UInt32 i = 0; i < 80; i++) {
+            AudioObjectPropertyAddress unk = { 0x78303030u + i, kAudioObjectPropertyScopeGlobal, 0 };
+            assert(!(*plugin)->HasProperty(plugin, OBJECT_CODEC, 1, &unk));
+        }
+        assert(unknown_count == start_unknown + 80);
+        /* Repeat probe deduplicates without inflating unknown_count. */
+        AudioObjectPropertyAddress dup_unk = { 0x78303030u, kAudioObjectPropertyScopeGlobal, 0 };
+        assert(!(*plugin)->HasProperty(plugin, OBJECT_CODEC, 1, &dup_unk));
+        assert(unknown_count == start_unknown + 80);
+
+        /* SetPropertyData rejections are recorded with deduplication on (object, sel, scope, elem, status). */
+        unsigned rej0 = set_reject_count;
+        AudioObjectPropertyAddress nsrt = { kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, 0 };
+        Float64 r44 = 44100.0;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC, 1, &nsrt, 0, NULL, sizeof(r44), &r44) == kAudioDeviceUnsupportedFormatError);
+        assert(set_reject_count == rej0 + 1 && codec_rate_reject_logged == 1);
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC, 1, &nsrt, 0, NULL, sizeof(r44), &r44) == kAudioDeviceUnsupportedFormatError);
+        assert(set_reject_count == rej0 + 1 && codec_rate_reject_logged == 2);
+
+        AudioObjectPropertyAddress ssrc = { kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeInput, 0 };
+        const UInt32 bad_src = 'xmic', four[4] = { 'imic', 'smic', 'fmic', 'lmic' };
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC, 1, &ssrc, 0, NULL, sizeof(bad_src), &bad_src) == kAudioHardwareIllegalOperationError);
+        assert(set_reject_count == rej0 + 2);
+        unsigned src_logs0 = codec_source_logged;
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC, 1, &ssrc, 0, NULL, sizeof(four), four) == 0);
+        assert(codec_source_logged == src_logs0 + 1);
+        /* Identical repeat write does not emit redundant source change log. */
+        assert((*plugin)->SetPropertyData(plugin, OBJECT_CODEC, 1, &ssrc, 0, NULL, sizeof(four), four) == 0);
+        assert(codec_source_logged == src_logs0 + 1);
     } else return 2;
     stop(OBJECT_SPEAKER);
     puts("audio plugin case passed");
@@ -644,7 +677,7 @@ class AudioPluginTest(unittest.TestCase):
         cases = ('pcm_format', 'write_full', 'write_error', 'short_write', 'unaligned_short_write',
                  'missing_device', 'clock_restart', 'shared_clock', 'speaker_statistics',
                  'volume_scope_and_notify', 'actuator_physical_device', 'actuator_one_channel', 'codec_four_mics',
-                 'receiver_route', 'element_boundaries', 'codec_siri_16k_rate_switch')
+                 'receiver_route', 'element_boundaries', 'codec_siri_16k_rate_switch', 'diagnostic_visibility')
         for case in cases:
             with self.subTest(case=case):
                 result = subprocess.run([str(self.binary), case], capture_output=True, text=True, timeout=5)

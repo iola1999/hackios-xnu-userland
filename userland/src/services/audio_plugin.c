@@ -763,7 +763,7 @@ property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32
  * What the HAL (or the virtual audio device through it) asks of an object that it does not have,
  * the first times for each object, selector, scope and element: what a device it will not take may lack.
  */
-#define UNKNOWN_TOLD            64
+#define UNKNOWN_TOLD            256
 static UInt32 unknown_told[UNKNOWN_TOLD][4];
 static unsigned unknown_count;
 
@@ -905,7 +905,7 @@ get_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 }
 
 static OSStatus
-set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
+set_property_data_inner(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
     const AudioObjectPropertyAddress *address, __unused UInt32 qualifier_size, __unused const void *qualifier, UInt32 size,
     const void *data)
 {
@@ -1028,6 +1028,19 @@ set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t
 		}
 		return wanted->mSampleRate == format.mSampleRate ? 0 : kAudioDeviceUnsupportedFormatError;
 	}
+}
+
+static OSStatus
+set_property_data(AudioServerPlugInDriverRef driver, AudioObjectID object, pid_t client,
+    const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier, UInt32 size,
+    const void *data)
+{
+	OSStatus status = set_property_data_inner(driver, object, client, address, qualifier_size, qualifier, size, data);
+
+	if (status != 0 && address != NULL) {
+		audio_log_set_rejected(object, address, size, status);
+	}
+	return status;
 }
 
 static OSStatus
