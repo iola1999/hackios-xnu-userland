@@ -299,6 +299,18 @@ setpriority(int which, int who, int prio)
 	return (int)SC(SYS_setpriority, which, who, prio, 0, 0, 0);
 }
 
+sem_t *
+sem_open(const char *name, int oflag, int mode, unsigned value)
+{
+	return (sem_t *)SC(SYS_sem_open, name, oflag, mode, value, 0, 0);
+}
+
+int
+sem_close(sem_t *sem)
+{
+	return (int)SC(SYS_sem_close, sem, 0, 0, 0, 0, 0);
+}
+
 int
 reboot(int howto)
 {

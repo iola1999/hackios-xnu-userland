@@ -26,7 +26,8 @@ enum {
 	SYS_select = 93, SYS_fsync = 95, SYS_setpriority = 96, SYS_socket = 97, SYS_bind = 104, SYS_gettimeofday = 116,
 	SYS_rename = 128, SYS_mkdir = 136, SYS_rmdir = 137, SYS_utimes = 138, SYS_pread = 153, SYS_pwrite = 154,
 	SYS_mount = 167, SYS_mmap = 197, SYS_lseek = 199, SYS_ftruncate = 201, SYS_getxattr = 234,
-	SYS_setxattr = 236, SYS_listxattr = 240, SYS_fsctl = 242, SYS_sysctlbyname = 274, SYS_stat64 = 338, SYS_fstat64 = 339,
+	SYS_setxattr = 236, SYS_listxattr = 240, SYS_fsctl = 242, SYS_sem_open = 268, SYS_sem_close = 269,
+	SYS_sysctlbyname = 274, SYS_stat64 = 338, SYS_fstat64 = 339,
 	SYS_lstat64 = 340, SYS_getdirentries64 = 344, SYS_lchown = 364,
 };
 
@@ -127,6 +128,9 @@ struct dirent {
 	char            d_name[1024];
 };
 
+typedef int     sem_t;
+#define SEM_FAILED      ((sem_t *)-1)
+
 #define WEXITSTATUS(s)  (((s) >> 8) & 0xff)
 #define WTERMSIG(s)     ((s) & 0x7f)
 #define WIFEXITED(s)    (WTERMSIG(s) == 0)
@@ -178,6 +182,8 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset);
 int     socket(int domain, int type, int protocol);
 int     bind(int fd, const void *address, unsigned length);
 int     setpriority(int which, int who, int prio);
+sem_t  *sem_open(const char *name, int oflag, int mode, unsigned value);
+int     sem_close(sem_t *sem);
 
 size_t  strlen(const char *s);
 int     strcmp(const char *a, const char *b);

@@ -981,6 +981,31 @@ configure_vnodes(void)
 	}
 }
 
+/*
+ * CaptiveNetworkSupport checks BYSetupAssistantNeedsToRun() when probing a captive Wi-Fi network;
+ * if en0 joins and finishes DHCP before SpringBoard creates "purplebuddy.sentinel", CNS treats an
+ * unactivated device as still in Setup Assistant and refuses WebSheet. Seed the same read-only
+ * POSIX sentinel (_BYSetLaunchSentinel: mode 0444, value 1) whenever com.apple.purplebuddy.plist
+ * is staged, before launchd starts configd and wifid.
+ */
+static void
+configure_setup_sentinel(void)
+{
+	struct stat st;
+	sem_t *sem;
+
+	if (stat("/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist", &st) != 0) {
+		return;
+	}
+	sem = sem_open("purplebuddy.sentinel", O_CREAT, 0444, 1);
+	if (sem == SEM_FAILED) {
+		printf("init: purplebuddy.sentinel: error %d\n", errno);
+		return;
+	}
+	sem_close(sem);
+	printf("init: purplebuddy.sentinel ready\n");
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -1050,6 +1075,7 @@ main(int argc, char **argv, char **envp)
 	chmod("/dev/console", 0666);
 	configure_inject();
 	configure_vnodes();
+	configure_setup_sentinel();
 	run_rc(in_image("/etc/rc"));
 	printf("\n=== init: done ===\n");
 	reboot(RB_HALT);

@@ -142,6 +142,7 @@ static void test_time(void) {}
 static void bind_weights(void) {}
 static void configure_inject(void) {}
 static void configure_vnodes(void) {}
+static void configure_setup_sentinel(void) {}
 static void run_rc(const char *path) { assert(!strcmp(path, "/etc/rc")); rc_runs++; }
 static int reboot(int flags) { assert(flags == RB_HALT); halts++; return -1; }
 '''
