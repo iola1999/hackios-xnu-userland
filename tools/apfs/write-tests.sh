@@ -19,15 +19,7 @@ ROOT=$(cd "$HERE/../.." && pwd)
 "$HERE/build-apfsck.sh" > /dev/null
 
 TOOL=$ROOT/apfs-work/apfs-tool
-stale=""
-[ -x "$TOOL" ] || stale=1
-for f in "$HERE"/*.c "$HERE"/apfs_tool.h "$HERE"/build-tool.sh \
-	"$ROOT"/../hackios-xnu-kernel/xnu-src/xnu-12377.121.6/bsd/miscfs/apfs/*.[ch] "$ROOT"/../hackios-xnu-kernel/xnu/files/bsd/miscfs/apfs/*.[ch] \
-	"$ROOT"/xnu/files/bsd/miscfs/apfs/*.[ch]; do
-	[ -n "$stale" ] && break
-	[ -e "$f" ] && [ "$f" -nt "$TOOL" ] && stale=1
-done
-[ -z "$stale" ] || "$HERE/build-tool.sh" "$TOOL" > /dev/null
+"$HERE/build-tool.sh" "$TOOL" > /dev/null
 
 export PATH="$ROOT/xnu-deps/build/bin:$PATH"
 exec python3 "$HERE/write-tests.py" "$@"

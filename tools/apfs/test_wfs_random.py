@@ -30,7 +30,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 import apfs                                                     # noqa: E402
 
-TOOL = os.path.join(ROOT, 'apfs-work', 'apfs-tool')
+TOOL = os.environ.get('APFS_TOOL') or os.path.join(ROOT, 'apfs-work', 'apfs-tool')
 APFSCK = os.path.join(ROOT, 'xnu-deps', 'build', 'apfsprogs', 'apfsck', 'apfsck')
 BS = 4096
 M64 = (1 << 64) - 1
