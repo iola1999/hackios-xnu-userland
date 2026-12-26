@@ -349,29 +349,45 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		python3 - obj/AnnibaleControl.app <<-'PY'
 		import math, struct, sys, zlib
 		out = sys.argv[1]
+		def chunk(kind, body):
+		    return struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body) & 0xffffffff)
 		for size, scale in ((120, 2), (180, 3)):
 		    rows, s = bytearray(), float(size)
+		    row_ys, knob_xs = (0.31*s, 0.50*s, 0.69*s), (0.36*s, 0.66*s, 0.44*s)
+		    track_x0, track_x1, track_half, knob_r = 0.21*s, 0.79*s, max(1.5, 0.032*s), max(4.0, 0.088*s)
 		    for y in range(size):
 		        rows.append(0)
-		        fy, t = y + 0.5, (y + 0.5) / s
+		        fy = y + 0.5
+		        t = fy / s
 		        br, bg, bb = 16.0 + 12.0 * (1.0 - t), 26.0 + 22.0 * (1.0 - t), 46.0 + 38.0 * (1.0 - t)
 		        for x in range(size):
 		            fx, r, g, b = x + 0.5, br, bg, bb
-		            for ty, kx in ((0.31*s, 0.36*s), (0.50*s, 0.66*s), (0.69*s, 0.44*s)):
-		                cx = max(0.21*s, min(0.79*s, fx))
+		            gd = math.hypot((fx - 0.5*s) / (0.65*s), (fy - 0.18*s) / (0.55*s))
+		            if gd < 1.0:
+		                glow = (1.0 - gd) * (1.0 - gd) * 0.28
+		                r += (56.0 - r) * glow
+		                g += (189.0 - g) * glow
+		                b += (248.0 - b) * glow
+		            for ty, kx in zip(row_ys, knob_xs):
+		                cx = max(track_x0, min(track_x1, fx))
 		                td = math.hypot(fx - cx, fy - ty)
-		                if td <= 0.032*s + 0.8:
-		                    a = max(0.0, min(1.0, 0.032*s + 0.5 - td))
+		                if td <= track_half + 0.8:
+		                    a = max(0.0, min(1.0, track_half + 0.5 - td))
 		                    tr, tg, tb = (56.0, 214.0, 245.0) if fx <= kx else (88.0, 108.0, 138.0)
 		                    r, g, b = r + (tr - r)*a, g + (tg - g)*a, b + (tb - b)*a
 		                kd = math.hypot(fx - kx, fy - ty)
-		                if kd <= 0.088*s + 1.0:
-		                    a = max(0.0, min(1.0, 0.088*s + 0.5 - kd))
-		                    r, g, b = r + (250.0 - r)*a, g + (253.0 - g)*a, b + (255.0 - b)*a
-		            rows += bytes((max(0, min(255, int(r))), max(0, min(255, int(g))), max(0, min(255, int(b)))))
-		    def chunk(kind, body):
-		        return struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body) & 0xffffffff)
-		    png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', size, size, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(bytes(rows), 9)) + chunk(b'IEND', b'')
+		                if kd <= knob_r + 1.0:
+		                    a = max(0.0, min(1.0, knob_r + 0.5 - kd))
+		                    shade = 0.94 + 0.06 * max(0.0, 1.0 - kd / knob_r)
+		                    r, g, b = r + (250.0*shade - r)*a, g + (253.0*shade - g)*a, b + (255.0 - b)*a
+		            rows.append(max(0, min(255, int(round(r)))))
+		            rows.append(max(0, min(255, int(round(g)))))
+		            rows.append(max(0, min(255, int(round(b)))))
+		    png = (b'\x89PNG\r\n\x1a\n' +
+		           chunk(b'IHDR', struct.pack('>IIBBBBB', size, size, 8, 2, 0, 0, 0)) +
+		           chunk(b'sRGB', b'\x00') +
+		           chunk(b'IDAT', zlib.compress(bytes(rows), 9)) +
+		           chunk(b'IEND', b''))
 		    open('%s/AppIcon60x60@%dx.png' % (out, scale), 'wb').write(png)
 		PY
 		if [ "$(uname)" = Darwin ]; then
@@ -380,7 +396,9 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		cp -a obj/AnnibaleControl.app obj/ipa/Payload/
 		(cd obj/ipa && python3 -m zipfile -c ../AnnibaleControl.ipa Payload)
 		rm -rf obj/ipa
-		echo "  AnnibaleControl.ipa: $(du -sk obj/AnnibaleControl.ipa | cut -f1) KB for trollstorehelper"
+		mkdir -p root/share
+		install -m 0644 obj/AnnibaleControl.ipa root/share/AnnibaleControl.ipa
+		echo "  AnnibaleControl.ipa: $(du -sk obj/AnnibaleControl.ipa | cut -f1) KB -> /annibale/share/AnnibaleControl.ipa"
 	fi
 
 	mkdir -p root/dev root/private/var root/lib
@@ -742,7 +760,10 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
 		echo "  PhotoImport.app in /Applications (com.annibale.photoimport)"
 	fi
 
-	if [ -d obj/AnnibaleControl.app ] && [ "${CONTROL_APP_IN_APPLICATIONS-1}" != 0 ]; then
+	# AnnibaleControl.ipa is staged in /annibale/share/AnnibaleControl.ipa and auto-installed
+	# onto the writable Data volume by annibale-settingsd via trollstorehelper (so updates work
+	# across firmware flashes without a duplicate /Applications copy triggering error 179).
+	if [ -d obj/AnnibaleControl.app ] && [ "${CONTROL_APP_IN_APPLICATIONS-0}" != 0 ]; then
 		cp -a obj/AnnibaleControl.app sysroot/Applications/
 		echo "  AnnibaleControl.app in /Applications (com.annibale.control)"
 	fi

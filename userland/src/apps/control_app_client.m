@@ -120,6 +120,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 	dispatch_queue_t _ioQueue;
 	struct ann_settings_state _state;
 	BOOL _daemonConnected;
+	BOOL _bootargsEditedInSession;
 	NSString *_stagedBootargs;
 	NSString *_lastError;
 }
@@ -207,7 +208,12 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 
 - (BOOL)hasPendingRebootBootargs:(NSString *)activeBootargs
 {
-	struct ann_settings_state st = [self currentState];
+	__block struct ann_settings_state st;
+	__block BOOL edited = NO;
+	dispatch_sync(_ioQueue, ^{
+		st = self->_state;
+		edited = self->_bootargsEditedInSession;
+	});
 	NSString *paddedActive = [NSString stringWithFormat:@" %@ ", activeBootargs ?: @""];
 
 	for (size_t i = 0; i < ann_settings_count(); i++) {
@@ -216,6 +222,14 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 			continue;
 		}
 		int32_t want = st.values[i];
+		/*
+		 * Only keys with a non-default NVRAM override (or explicitly reset in this session)
+		 * require a reboot; default keys never emit NVRAM tokens and must not trigger a
+		 * false banner against host/loader command-line boot-args.
+		 */
+		if (want == d->default_val && !edited) {
+			continue;
+		}
 		NSString *prefix = [NSString stringWithFormat:@" %s=", d->target_name];
 		NSRange r = [paddedActive rangeOfString:prefix options:NSBackwardsSearch];
 		int32_t booted = d->default_val;
@@ -263,11 +277,7 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 
 	t.chargerStateText = read_sysctl_string("kern.annibale.charger_state");
 	t.backlightCapText = read_sysctl_string("kern.annibale.bl_nits_cap");
-	NSString *ba = read_sysctl_string("kern.annibale.bootargs");
-	if (ba.length == 0) {
-		ba = read_sysctl_string("kern.bootargs");
-	}
-	t.activeBootargs = ba;
+	t.activeBootargs = read_sysctl_string("kern.bootargs");
 	return t;
 }
 
@@ -428,6 +438,9 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 			(void)parse_kv_int(cstr, "reboot=", &reboot);
 			(void)parse_kv_int(cstr, "rc=", &rc);
 			(void)ann_settings_set_value(&self->_state, settingID, value);
+			if (desc->delivery == ANN_DELIV_BOOT_ARG) {
+				self->_bootargsEditedInSession = YES;
+			}
 			[self syncBootargsLocked];
 			self->_lastError = nil;
 		} else {
@@ -523,8 +536,12 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		NSString *resp = [self sendCommandLocked:cmd errorOut:&err];
 		BOOL ok = (resp != nil && [resp hasPrefix:@"OK"]);
 		if (ok) {
+			BOOL hadStaged = (self->_stagedBootargs.length > 0);
 			ann_settings_reset_group(&self->_state, group);
 			[self syncBootargsLocked];
+			if (hadStaged && (group == ANN_GROUP_GENERAL || group == ANN_GROUP_DEVELOPER)) {
+				self->_bootargsEditedInSession = YES;
+			}
 			self->_lastError = nil;
 		} else {
 			self->_lastError = err ?: resp;
@@ -545,8 +562,12 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		NSString *resp = [self sendCommandLocked:@"RESET_ALL" errorOut:&err];
 		BOOL ok = (resp != nil && [resp hasPrefix:@"OK"]);
 		if (ok) {
+			BOOL hadStaged = (self->_stagedBootargs.length > 0);
 			ann_settings_init_defaults(&self->_state);
 			[self syncBootargsLocked];
+			if (hadStaged) {
+				self->_bootargsEditedInSession = YES;
+			}
 			self->_lastError = nil;
 		} else {
 			self->_lastError = err ?: resp;

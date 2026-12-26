@@ -36,6 +36,7 @@ USERLAND = ROOT / "userland"
 CORE_H = APPS / "annibale_settings_core.h"
 CORE_C = APPS / "annibale_settings_core.c"
 DIAG_C = APPS / "annibale_diag_export.c"
+BUILTIN_C = APPS / "annibale_builtin_app.c"
 DAEMON_C = APPS / "annibale_settingsd.c"
 FOD_H = APPS / "annibale_fod_render.h"
 CLIENT_M = APPS / "control_app_client.m"
@@ -625,7 +626,12 @@ def verify_manifest_plists() -> None:
     assert ent["application-identifier"] == "com.annibale.control"
     assert ent["platform-application"] is True
     assert ent["com.apple.private.security.no-container"] is True
-    print("  [PASS] App Info.plist, entitlements & LaunchDaemon plist verified")
+    info = plistlib.loads((APPS / "control_app.plist").read_bytes())
+    icon_files = info["CFBundleIcons"]["CFBundlePrimaryIcon"]["CFBundleIconFiles"]
+    assert "AppIcon60x60" in icon_files, f"missing AppIcon60x60 in CFBundleIcons: {icon_files}"
+    assert info["CFBundleSignature"] == "????"
+    assert info["CFBundleSupportedPlatforms"] == ["iPhoneOS"]
+    print("  [PASS] App Info.plist (with CFBundleIcons), entitlements & LaunchDaemon plist verified")
 
 
 def verify_iphoneos_arm64e_compile(tmpdir: Path) -> None:
@@ -648,7 +654,7 @@ def verify_iphoneos_arm64e_compile(tmpdir: Path) -> None:
     daemon_bin = tmpdir / "annibale-settingsd"
     subprocess.run(
         clang + ["-framework", "CoreFoundation", "-framework", "IOKit",
-                 str(CORE_C), str(DIAG_C), str(DAEMON_C), "-o", str(daemon_bin)],
+                 str(CORE_C), str(DIAG_C), str(BUILTIN_C), str(DAEMON_C), "-o", str(daemon_bin)],
         check=True,
     )
     assert daemon_bin.stat().st_size > 16384
@@ -680,7 +686,7 @@ def main() -> None:
         subprocess.run(
             ["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-pthread",
-             f"-I{APPS}", str(CORE_C), str(DIAG_C), str(harness), "-o", str(binary)],
+             f"-I{APPS}", str(CORE_C), str(DIAG_C), str(BUILTIN_C), str(harness), "-o", str(binary)],
             check=True,
         )
         subprocess.run([str(binary), str(tmpdir), sd], check=True)

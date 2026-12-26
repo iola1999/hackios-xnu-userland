@@ -125,6 +125,7 @@ TARGETS = [
         "sources": [
             "src/apps/annibale_settings_core.c",
             "src/apps/annibale_diag_export.c",
+            "src/apps/annibale_builtin_app.c",
             "src/apps/annibale_settingsd.c",
         ],
         "flags": ["-O1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "IOKit"],

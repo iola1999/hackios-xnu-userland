@@ -761,7 +761,9 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 		cell.selectionStyle = UITableViewCellSelectionStyleNone;
 		UIListContentConfiguration *cfg = [cell defaultContentConfiguration];
 		cfg.text = @"部分启动参数将在下次重启后生效";
-		cfg.secondaryText = client.stagedBootargs;
+		cfg.secondaryText = client.stagedBootargs.length > 0
+		    ? client.stagedBootargs
+		    : @"已恢复默认，重启后清除启动参数覆盖";
 		cfg.secondaryTextProperties.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
 		cfg.secondaryTextProperties.color = UIColor.secondaryLabelColor;
 		cfg.image = [UIImage systemImageNamed:@"arrow.triangle.2.circlepath.circle.fill"];

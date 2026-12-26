@@ -13,9 +13,11 @@
  */
 #include "annibale_settings_core.h"
 #include "annibale_diag_export.h"
+#include "annibale_builtin_app.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -1025,8 +1027,23 @@ cli_print_usage(void)
 {
 	fprintf(stderr,
 	    "usage: annibale-settingsd [--daemon | apply-boot | dump | status | bootargs | "
-	    "export-diag [path] | get <key> | set <key> <val> | reset-group <group> | reset-all]\n");
+	    "export-diag [path] | sync-app [--force] | get <key> | set <key> <val> | "
+	    "reset-group <group> | reset-all]\n");
 	return 2;
+}
+
+static void *
+builtin_app_sync_thread(void *arg)
+{
+	(void)arg;
+	struct ann_builtin_app_cfg cfg;
+	struct ann_builtin_app_result res;
+	ann_builtin_app_cfg_init(&cfg);
+	cfg.stop_flag = &g_stop_requested;
+	enum ann_builtin_app_status st = ann_builtin_app_sync(&cfg, &res);
+	fprintf(stderr, "annibale-settingsd: builtin-app status=%s attempts=%u rc=%d sha=%.12s\n",
+	    ann_builtin_app_status_name(st), res.attempts, res.last_rc, res.ipa_sha256);
+	return NULL;
 }
 
 int
@@ -1053,7 +1070,13 @@ main(int argc, char **argv)
 			return 1;
 		}
 		fprintf(stderr, "annibale-settingsd: listening on %s\n", ctx.sock_path);
+		pthread_t sync_tid;
+		bool sync_started = (pthread_create(&sync_tid, NULL, builtin_app_sync_thread, NULL) == 0);
 		(void)ann_settingsd_serve_fd(&ctx, sfd);
+		g_stop_requested = 1;
+		if (sync_started) {
+			(void)pthread_join(sync_tid, NULL);
+		}
 		close(sfd);
 		(void)unlink(ctx.sock_path);
 		return 0;
@@ -1126,6 +1149,18 @@ main(int argc, char **argv)
 		ann_settingsd_handle_request(&ctx, "EXPORT_DIAG", resp, sizeof(resp));
 		fputs(resp, stdout);
 		return strncmp(resp, "OK", 2) == 0 ? 0 : 1;
+	}
+	if (strcmp(cmd, "sync-app") == 0 && (argc == 2 || (argc == 3 && strcmp(argv[2], "--force") == 0))) {
+		struct ann_builtin_app_cfg cfg;
+		struct ann_builtin_app_result res;
+		ann_builtin_app_cfg_init(&cfg);
+		cfg.initial_delay_ms = 0;
+		cfg.max_attempts = 1;
+		cfg.force = (argc == 3);
+		enum ann_builtin_app_status st = ann_builtin_app_sync(&cfg, &res);
+		printf("status=%s attempts=%u rc=%d sha=%s\n",
+		    ann_builtin_app_status_name(st), res.attempts, res.last_rc, res.ipa_sha256);
+		return (st == ANN_BUILTIN_INSTALLED || st == ANN_BUILTIN_UP_TO_DATE) ? 0 : 1;
 	}
 	return cli_print_usage();
 }
