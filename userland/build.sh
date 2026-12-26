@@ -218,7 +218,7 @@ done
 
 if [ -d $IOS/rootfs/usr/lib ]; then
 	for t in hello_dyn bbfw_extract svc_test svcprobe surf_test drawable_test anntouch annsh gnsslog irtool nfctool fptool annsig framewatch lsprobe mg_test \
-		cpu_test cow_test cg_test metal_dev metal_stubdev metal_drv_test ubo_test metal_caps metal_props orientd \
+		cpu_test cow_test cg_test metal_dev metal_stubdev metal_drv_test ubo_test metal_caps metal_props orientd annibale-settingsd \
 		shm_test apfs_mmap_test dpw_test fhw_test vol_ls snap_test font_test metal_test net_test store_test \
 		battery_test keychain_test attn_test wifipw_test a80211_test sound_test torch_test camera_test camera_avtest \
 		record_test video_decode_test video_encode_test video_player_test video_combined_test; do
@@ -338,6 +338,49 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		(cd obj/ipa && python3 -m zipfile -c ../AnnibaleRemote.ipa Payload)
 		rm -rf obj/ipa
 		echo "  AnnibaleRemote.ipa: $(du -sk obj/AnnibaleRemote.ipa | cut -f1) KB for trollstorehelper"
+	fi
+
+	if [ -f obj/annibale_control ]; then
+		rm -rf obj/AnnibaleControl.app obj/ipa obj/AnnibaleControl.ipa
+		mkdir -p obj/AnnibaleControl.app obj/ipa/Payload
+		cp obj/annibale_control obj/AnnibaleControl.app/AnnibaleControl
+		cp src/apps/control_app.plist obj/AnnibaleControl.app/Info.plist
+		printf 'APPL????' > obj/AnnibaleControl.app/PkgInfo
+		python3 - obj/AnnibaleControl.app <<-'PY'
+		import math, struct, sys, zlib
+		out = sys.argv[1]
+		for size, scale in ((120, 2), (180, 3)):
+		    rows, s = bytearray(), float(size)
+		    for y in range(size):
+		        rows.append(0)
+		        fy, t = y + 0.5, (y + 0.5) / s
+		        br, bg, bb = 16.0 + 12.0 * (1.0 - t), 26.0 + 22.0 * (1.0 - t), 46.0 + 38.0 * (1.0 - t)
+		        for x in range(size):
+		            fx, r, g, b = x + 0.5, br, bg, bb
+		            for ty, kx in ((0.31*s, 0.36*s), (0.50*s, 0.66*s), (0.69*s, 0.44*s)):
+		                cx = max(0.21*s, min(0.79*s, fx))
+		                td = math.hypot(fx - cx, fy - ty)
+		                if td <= 0.032*s + 0.8:
+		                    a = max(0.0, min(1.0, 0.032*s + 0.5 - td))
+		                    tr, tg, tb = (56.0, 214.0, 245.0) if fx <= kx else (88.0, 108.0, 138.0)
+		                    r, g, b = r + (tr - r)*a, g + (tg - g)*a, b + (tb - b)*a
+		                kd = math.hypot(fx - kx, fy - ty)
+		                if kd <= 0.088*s + 1.0:
+		                    a = max(0.0, min(1.0, 0.088*s + 0.5 - kd))
+		                    r, g, b = r + (250.0 - r)*a, g + (253.0 - g)*a, b + (255.0 - b)*a
+		            rows += bytes((max(0, min(255, int(r))), max(0, min(255, int(g))), max(0, min(255, int(b)))))
+		    def chunk(kind, body):
+		        return struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body) & 0xffffffff)
+		    png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', size, size, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(bytes(rows), 9)) + chunk(b'IEND', b'')
+		    open('%s/AppIcon60x60@%dx.png' % (out, scale), 'wb').write(png)
+		PY
+		if [ "$(uname)" = Darwin ]; then
+			/usr/bin/codesign --force --sign - --entitlements obj/.deps/annibale_control.entitlements obj/AnnibaleControl.app
+		fi
+		cp -a obj/AnnibaleControl.app obj/ipa/Payload/
+		(cd obj/ipa && python3 -m zipfile -c ../AnnibaleControl.ipa Payload)
+		rm -rf obj/ipa
+		echo "  AnnibaleControl.ipa: $(du -sk obj/AnnibaleControl.ipa | cut -f1) KB for trollstorehelper"
 	fi
 
 	mkdir -p root/dev root/private/var root/lib
@@ -467,7 +510,7 @@ PY
 	rm -f root/etc/quiet
 	[ -n "$QUIET" ] && : > root/etc/quiet
 
-	cp com.annibale.demo.plist com.annibale.wifi.plist com.annibale.trollstore.plist com.annibale.orientd.plist root/LaunchDaemons/
+	cp com.annibale.demo.plist com.annibale.wifi.plist com.annibale.trollstore.plist com.annibale.orientd.plist com.annibale.settingsd.plist root/LaunchDaemons/
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $IOS/rootfs.slt ] && VOLUME="--root-volume $IOS/rootfs.slt"
 	[ "${THERMALMONITORD:-0}" = "1" ] && IOS_JOBS="${IOS_JOBS:+$IOS_JOBS }com.apple.thermalmonitord"
@@ -688,6 +731,11 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
 	if [ -d obj/PhotoImport.app ] && [ "${PHOTOIMPORT_IN_APPLICATIONS-1}" != 0 ]; then
 		cp -a obj/PhotoImport.app sysroot/Applications/
 		echo "  PhotoImport.app in /Applications (com.annibale.photoimport)"
+	fi
+
+	if [ -d obj/AnnibaleControl.app ] && [ "${CONTROL_APP_IN_APPLICATIONS-1}" != 0 ]; then
+		cp -a obj/AnnibaleControl.app sysroot/Applications/
+		echo "  AnnibaleControl.app in /Applications (com.annibale.control)"
 	fi
 
 	for app in ../apps/*.app; do

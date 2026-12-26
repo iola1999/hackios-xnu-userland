@@ -117,6 +117,25 @@ TARGETS = [
     {"name": "lsprobe", "type": "exe", "sources": ["src/apps/lsprobe.m"], "flags": ["-O1", "-framework", "Foundation"]},
     {"name": "orientd", "type": "exe", "sources": ["src/apps/orientd.c"], "flags": ["-O1", "-Wall", "-Wextra", "-Werror"]},
     {
+        "name": "annibale-settingsd",
+        "type": "exe",
+        "sources": ["src/apps/annibale_settings_core.c", "src/apps/annibale_settingsd.c"],
+        "flags": ["-O1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "IOKit"],
+    },
+    {
+        "name": "annibale_control",
+        "type": "exe",
+        "sources": [
+            "src/apps/annibale_settings_core.c",
+            "src/apps/control_app_client.m",
+            "src/apps/control_app_fod_vc.m",
+            "src/apps/control_app_island_vc.m",
+            "src/apps/control_app_main.m",
+        ],
+        "flags": ["-O1", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "QuartzCore"],
+        "entitlements": "src/apps/control_app.entitlements",
+    },
+    {
         "name": "photoimport",
         "type": "exe",
         "sources": ["src/apps/photoimport.m"],

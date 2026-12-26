@@ -296,6 +296,10 @@ mescal_init(void)
 	const char *name = getprogname();
 	if (!mescal_process_wanted(name))
 		return;
+	if (access("/private/var/annibale-settings/mescal.disabled", F_OK) == 0) {
+		mescal_say("annibale: mescal: disabled via annibale-settings; original untouched\n");
+		return;
+	}
 	mescal_say("annibale: mescal: constructor in %s pid=%d\n", name, (int)getpid());
 
 	void *sym = dlsym(RTLD_DEFAULT, kSignSymbol);
