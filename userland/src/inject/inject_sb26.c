@@ -946,6 +946,50 @@ sb26_log_self_uuid(const char *prog)
     sysctlbyname("kern.annibale.say", NULL, NULL, line, strlen(line) + 1);
 }
 
+/*
+ * FrontBoard reads BKNoWatchdogs (0x1aa7b7d64) and FBLaunchWatchdogScale (0x1aa78e920)
+ * from SpringBoard's own com.apple.springboard domain. During Mode 3 Reset All Settings,
+ * DDRTaskRemoveAllPreferences removes com.apple.springboard.plist and SpringBoard's exit
+ * synchronize recreates it without these keys, so init preserves the existing file on the
+ * next boot. Restore only missing watchdog keys before FrontBoard initializes, leaving
+ * existing values and all user preferences untouched.
+ */
+static void
+sb26_ensure_watchdog_preferences(void)
+{
+    CFStringRef domain = CFSTR("com.apple.springboard");
+    int dirty = 0;
+
+    CFTypeRef no_wd = CFPreferencesCopyValue(CFSTR("BKNoWatchdogs"), domain,
+        kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (no_wd) {
+        CFRelease(no_wd);
+    } else {
+        CFPreferencesSetValue(CFSTR("BKNoWatchdogs"), kCFBooleanTrue, domain,
+            kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        dirty = 1;
+    }
+
+    CFTypeRef scale = CFPreferencesCopyValue(CFSTR("FBLaunchWatchdogScale"), domain,
+        kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    if (scale) {
+        CFRelease(scale);
+    } else {
+        double factor = 20.0;
+        CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &factor);
+        if (num) {
+            CFPreferencesSetValue(CFSTR("FBLaunchWatchdogScale"), num, domain,
+                kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+            CFRelease(num);
+            dirty = 1;
+        }
+    }
+
+    if (dirty) {
+        CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    }
+}
+
 __attribute__((constructor)) static void
 install_sb26(void)
 {
@@ -956,6 +1000,7 @@ install_sb26(void)
     sb26_log_self_uuid(prog);
     if (!strcmp(prog, "SpringBoard")) {
         sb26_ensure_chinese_preferences();
+        sb26_ensure_watchdog_preferences();
         sb26_sync_initial_brightness(0);
     }
     if (!strcmp(prog, "SpringBoard") || !strcmp(prog, "Preferences")) {

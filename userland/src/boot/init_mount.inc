@@ -284,6 +284,17 @@ mount_writable(void)
 	static char skeleton[16384];
 	static const char *const markers[] = { "/private/var/db/diagnostics/.migrated",
 		                               "/private/var/db/diagnostics/timesync/.migrated", "/private/var/db/uuidtext/.migrated" };
+	/*
+	 * Platform-invariant boot preferences with no user-facing Settings toggles:
+	 * always refresh from the boot image so Mode 3 Reset All Settings (or an OS build bump
+	 * when datamigrator is denied) cannot leave stale or empty plists that break next boot.
+	 */
+	static const char *const always_refresh[] = {
+		"/private/var/mobile/Library/Preferences/com.apple.coreanimation.plist",
+		"/private/var/mobile/Library/Preferences/com.apple.frontboard.plist",
+		"/private/var/mobile/Library/Preferences/com.apple.migration.plist",
+		"/private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist",
+	};
 	int ok = 0, kind, fd, made = 0, files = 0;
 	const char *jb;
 	struct stat st;
@@ -335,8 +346,16 @@ mount_writable(void)
 		} else if (count == 3 && f[0][0] == 'l') {
 			symlink(f[1], f[2]);
 		} else if (count == 6 && f[0][0] == 'f') {
-			/* a file of ours to start with (build.sh: the var/ directory): keep existing persistent file */
-			if (lstat(f[4], &st) != 0) {
+			/* Keep existing user-mutable persistent files; refresh platform-invariant boot plists. */
+			int refresh = 0;
+
+			for (unsigned i = 0; i < sizeof(always_refresh) / sizeof(always_refresh[0]); i++) {
+				if (strcmp(f[4], always_refresh[i]) == 0) {
+					refresh = 1;
+					break;
+				}
+			}
+			if (lstat(f[4], &st) != 0 || refresh) {
 				if (!copy_file(in_image(f[5]), f[4], (int)parse_number(f[1], 8),
 				    (int)parse_number(f[2], 10), (int)parse_number(f[3], 10))) {
 					printf("  %s: %s\n", f[4], strerror(errno));

@@ -411,6 +411,50 @@ class JobGenerationTest(unittest.TestCase):
             self.assertEqual(tm.get('StandardErrorPath'), '/dev/console')
             self.assertEqual(tm.get('StandardOutPath'), '/dev/console')
 
+    def test_seld_denied_while_reset_and_passd_kept(self):
+        """com.apple.seld stays denied (avoiding Mode 3 QueuedXPC hang) while reset/passd stay active."""
+        script = Path(__file__).with_name('mkjobs.py')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'ios'
+            daemons = root / 'System/Library/LaunchDaemons'
+            daemons.mkdir(parents=True)
+            specs = [
+                ('com.apple.seld', '/usr/libexec/seld',
+                 {'com.apple.seld.aps': True, 'com.apple.seld.tsmmanager': True}),
+                ('com.apple.devicedataresetd', '/usr/libexec/devicedataresetd',
+                 {'com.apple.devicedatareset.DeviceDataResetService': True}),
+                ('com.apple.passd', '/System/Library/PrivateFrameworks/PassKitCore.framework/passd',
+                 {'com.apple.passd.library': True}),
+            ]
+            for label, prog, services in specs:
+                binary = root / prog.lstrip('/')
+                binary.parent.mkdir(parents=True, exist_ok=True)
+                binary.touch()
+                (daemons / f'{label}.plist').write_bytes(plistlib.dumps({
+                    'Label': label,
+                    'Program': prog,
+                    'MachServices': services,
+                    'RunAtLoad': True,
+                }))
+
+            for tag, allow in (('empty', ''), ('k90_default', 'com.apple.dmd audio bluetooth')):
+                dest = Path(directory) / f'out_{tag}'
+                subprocess.run([sys.executable, str(script), '--rest', str(root), str(dest)],
+                               check=True, env=dict(os.environ, ALLOW=allow),
+                               stdout=subprocess.DEVNULL)
+                self.assertFalse((dest / 'com.apple.seld.plist').exists(), tag)
+                reset_job = plistlib.loads((dest / 'com.apple.devicedataresetd.plist').read_bytes())
+                self.assertEqual(reset_job['MachServices'],
+                                 {'com.apple.devicedatareset.DeviceDataResetService': True})
+                passd_job = plistlib.loads((dest / 'com.apple.passd.plist').read_bytes())
+                self.assertEqual(passd_job['MachServices'], {'com.apple.passd.library': True})
+
+            dest_allow = Path(directory) / 'out_allow_seld'
+            subprocess.run([sys.executable, str(script), '--rest', str(root), str(dest_allow)],
+                           check=True, env=dict(os.environ, ALLOW='com.apple.seld'),
+                           stdout=subprocess.DEVNULL)
+            self.assertTrue((dest_allow / 'com.apple.seld.plist').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

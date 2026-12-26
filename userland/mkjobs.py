@@ -169,7 +169,12 @@ DENY = ('watchdog', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'softwareupdate',
         # fairplayd.H2 requires FairPlayIOKit (absent here) and exits(0) immediately while launchd keeps
         # com.apple.fairplayd.versioned / HostSpecialPort 17 receive rights alive, hanging locationd SAPInit
         # MIG 5395 -> passd -> Passbook; fairplaydeviceidentityd remains allowed below.
-        'fairplayd.H2')
+        'fairplayd.H2',
+        # com.apple.seld manages Apple Stockholm eSE hardware and depends on com.apple.nfcd (denied above).
+        # Without nfcd, NearField keeps hwSupport=0 (neither Supported=2 nor None=4), so seld still listens
+        # on com.apple.seld.tsmmanager and queues deleteAllWalletAppletsAndCleanupWithTSMWithCompletion: in
+        # _delayedXPCRequests forever, hanging Mode 3 Reset All Settings (DDRTaskEraseWalletPasses -> passd).
+        'com.apple.seld')
 
 # cameracaptured and fontservicesd must not be blocked:
 # - cameracaptured allows on-demand camera capture service for Control Center and Camera.
@@ -186,6 +191,8 @@ assert not any(word in 'com.apple.nsurlsessiond' for word in DENY), "nsurlsessio
 assert not any(word in 'com.apple.akd' for word in DENY), "akd must not be in DENY"
 assert not any(word in 'com.apple.avconferenced' for word in DENY), "avconferenced must not be in DENY"
 assert not any(word in 'com.apple.mobileassetd' for word in DENY), "mobileassetd must not be in DENY"
+assert not any(word in 'com.apple.devicedataresetd' for word in DENY), "devicedataresetd must not be in DENY"
+assert not any(word in 'com.apple.passd' for word in DENY), "passd must not be in DENY"
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out
 DENY = tuple(word for word in DENY if word not in os.environ.get('ALLOW', '').split())
