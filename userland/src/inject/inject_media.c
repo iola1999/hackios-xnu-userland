@@ -867,6 +867,8 @@ static struct replacement {
 	{ "FigCaptureSourceBacking",
 	  "initWithMediaType:attributes:cachedProperties:formats:missingFormatNames:synchronizedStreamUniqueIDs:unsynchronizedStreamUniqueIDs:",
 	  0UL, (IMP)source_backing_init, &original_source_backing_init, true, false },
+	{ "BWImageQueueSinkNode", "renderSampleBuffer:forInput:",
+	  0UL, (IMP)preview_sink_render_sample, &original_preview_sink_render, true, false },
 };
 
 /* ---- the Metal device leaves this process on iOS 16.5 when cvadepth-iOS.metallib is absent -------- */

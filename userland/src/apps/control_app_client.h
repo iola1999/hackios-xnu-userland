@@ -36,7 +36,23 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSString *)powerBadgeText;
 @end
 
+@interface AnnibaleDiagExportResult : NSObject
+@property (nonatomic, assign) BOOL ok;
+@property (nonatomic, copy) NSString *path;
+@property (nonatomic, assign) NSUInteger bytes;
+@property (nonatomic, assign) uint32_t redactedTotal;
+@property (nonatomic, assign) uint32_t redactedMac;
+@property (nonatomic, assign) uint32_t redactedIp;
+@property (nonatomic, assign) uint32_t redactedSecret;
+@property (nonatomic, assign) uint32_t redactedPath;
+@property (nonatomic, assign) uint32_t redactedTelecom;
+@property (nonatomic, assign) BOOL truncated;
+@property (nonatomic, copy, nullable) NSString *content;
+@property (nonatomic, copy, nullable) NSString *errorMessage;
+@end
+
 typedef void (^AnnibaleActionCompletion)(BOOL ok, BOOL appliedNow, BOOL needsReboot, NSString * _Nullable message);
+typedef void (^AnnibaleDiagCompletion)(AnnibaleDiagExportResult *result);
 
 @interface AnnibaleSettingsClient : NSObject
 
@@ -65,14 +81,18 @@ typedef void (^AnnibaleActionCompletion)(BOOL ok, BOOL appliedNow, BOOL needsReb
 - (void)resetGroup:(enum ann_setting_group)group
         completion:(nullable AnnibaleActionCompletion)completion;
 - (void)resetAllWithCompletion:(nullable AnnibaleActionCompletion)completion;
+- (void)exportDiagnosticWithCompletion:(nullable AnnibaleDiagCompletion)completion;
 
 @end
 
-/* View controllers implemented in control_app_fod_vc.m and control_app_island_vc.m. */
+/* View controllers implemented in control_app_{fod,island,diag}_vc.m. */
 @interface AnnibaleFODViewController : UITableViewController
 @end
 
 @interface AnnibaleIslandViewController : UITableViewController
+@end
+
+@interface AnnibaleDiagViewController : UIViewController
 @end
 
 NS_ASSUME_NONNULL_END

@@ -1133,7 +1133,9 @@ iris_plugin_init(void)
 {
 #ifdef ANNIBALE_AVC
 	bool mirroring = !strcmp(getprogname(), "airplayd");
-	iris_plugin_log("iris_vt: AVC registration status %d\n", (int)annibale_register_avc(mirroring));
+	if (access("/System/Library/VideoEncoders/H264H7.videoencoder", R_OK) != 0) {
+		iris_plugin_log("iris_vt: AVC registration status %d\n", (int)annibale_register_avc(mirroring));
+	}
 	if (mirroring) return;
 #endif
 	register_iris_videotoolbox_decoders();

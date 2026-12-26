@@ -12,6 +12,7 @@
  *   3. Provide CLI subcommands for rsh/ssh administration without recompiling the kernel.
  */
 #include "annibale_settings_core.h"
+#include "annibale_diag_export.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -38,8 +39,10 @@
 
 struct ann_backend_ops {
 	int (*sysctl_get_int)(void *opaque, const char *name, int32_t *out_val);
+	int (*sysctl_get_str)(void *opaque, const char *name, char *buf, size_t cap);
 	int (*sysctl_set_int)(void *opaque, const char *name, int32_t val);
 	int (*sysctl_set_str)(void *opaque, const char *name, const char *val);
+	int (*read_kmsgbuf)(void *opaque, char *buf, size_t cap, size_t *out_len);
 	int (*notify_publish_u64)(void *opaque, const char *name, uint64_t val);
 	int (*nvram_set_str)(void *opaque, const char *key, const char *val);
 	int (*mescal_set_enabled)(void *opaque, const char *flag_path, bool enabled);
@@ -56,6 +59,10 @@ struct ann_daemon_ctx {
 	char plist_path[512];
 	char mescal_flag_path[512];
 	char sock_path[256];
+	char diag_export_path[512];
+	char panic_log_path[512];
+	char crash_dir_mobile[512];
+	char crash_dir_root[512];
 	uid_t extra_allowed_uid; /* 0 on device (allows 0 & 501 only); test uid in host tests */
 	bool enforce_peercred;
 	struct ann_settings_state state;
@@ -81,6 +88,47 @@ darwin_sysctl_get_int(void *opaque, const char *name, int32_t *out_val)
 		return errno;
 	}
 	*out_val = (int32_t)v;
+	return 0;
+}
+
+static int
+darwin_sysctl_get_str(void *opaque, const char *name, char *buf, size_t cap)
+{
+	(void)opaque;
+	if (name == NULL || buf == NULL || cap < 2) {
+		return EINVAL;
+	}
+	size_t len = cap - 1;
+	memset(buf, 0, cap);
+	if (sysctlbyname(name, buf, &len, NULL, 0) != 0) {
+		return errno;
+	}
+	buf[cap - 1] = '\0';
+	return 0;
+}
+
+static int
+darwin_read_kmsgbuf(void *opaque, char *buf, size_t cap, size_t *out_len)
+{
+	(void)opaque;
+	if (buf == NULL || cap == 0 || out_len == NULL) {
+		return EINVAL;
+	}
+	typedef int (*ProcKmsgbufFn)(void *, uint32_t);
+	static ProcKmsgbufFn fn;
+	static bool looked_up;
+	if (!looked_up) {
+		*(void **)&fn = dlsym(RTLD_DEFAULT, "proc_kmsgbuf");
+		looked_up = true;
+	}
+	if (fn == NULL) {
+		return ENOTSUP;
+	}
+	int n = fn(buf, (uint32_t)cap);
+	if (n <= 0) {
+		return errno ? errno : EIO;
+	}
+	*out_len = ((size_t)n < cap) ? (size_t)n : cap;
 	return 0;
 }
 
@@ -249,12 +297,18 @@ ann_daemon_ctx_init(struct ann_daemon_ctx *ctx)
 	snprintf(ctx->plist_path, sizeof(ctx->plist_path), "%s", ANN_SETTINGS_PLIST_DEFAULT);
 	snprintf(ctx->mescal_flag_path, sizeof(ctx->mescal_flag_path), "%s", ANN_SETTINGS_MESCAL_OFF_DEFAULT);
 	snprintf(ctx->sock_path, sizeof(ctx->sock_path), "%s", ANN_SETTINGS_SOCK_DEFAULT);
+	snprintf(ctx->diag_export_path, sizeof(ctx->diag_export_path), "%s", ANN_DIAG_EXPORT_PATH_DEFAULT);
+	snprintf(ctx->panic_log_path, sizeof(ctx->panic_log_path), "%s", ANN_DIAG_PANIC_LOG_DEFAULT);
+	snprintf(ctx->crash_dir_mobile, sizeof(ctx->crash_dir_mobile), "%s", ANN_DIAG_CRASH_DIR_MOBILE);
+	snprintf(ctx->crash_dir_root, sizeof(ctx->crash_dir_root), "%s", ANN_DIAG_CRASH_DIR_ROOT);
 	ctx->enforce_peercred = true;
 	ann_settings_init_defaults(&ctx->state);
 #ifndef ANN_SETTINGSD_NO_DARWIN_IO
 	ctx->ops.sysctl_get_int = darwin_sysctl_get_int;
+	ctx->ops.sysctl_get_str = darwin_sysctl_get_str;
 	ctx->ops.sysctl_set_int = darwin_sysctl_set_int;
 	ctx->ops.sysctl_set_str = darwin_sysctl_set_str;
+	ctx->ops.read_kmsgbuf = darwin_read_kmsgbuf;
 	ctx->ops.notify_publish_u64 = darwin_notify_publish_u64;
 	ctx->ops.nvram_set_str = darwin_nvram_set_str;
 #endif
@@ -759,6 +813,34 @@ ann_settingsd_handle_request(struct ann_daemon_ctx *ctx, const char *req_in, cha
 		return;
 	}
 
+	if (strcmp(argv[0], "EXPORT_DIAG") == 0 && argc == 1) {
+		struct ann_diag_ops dops = {
+			.sysctl_get_int = ctx->ops.sysctl_get_int,
+			.sysctl_get_str = ctx->ops.sysctl_get_str,
+			.read_kmsgbuf = ctx->ops.read_kmsgbuf,
+			.now_epoch_sec = NULL,
+			.panic_log_path = ctx->panic_log_path,
+			.crash_dir_mobile = ctx->crash_dir_mobile,
+			.crash_dir_root = ctx->crash_dir_root,
+			.opaque = ctx->ops.opaque,
+		};
+		struct ann_diag_result res;
+		memset(&res, 0, sizeof(res));
+		int rc = ann_diag_export_to_file(ctx->diag_export_path, &ctx->state, &dops, &res);
+		if (rc != 0) {
+			snprintf(resp, resp_cap, "ERR %d export_failed\n", rc);
+			return;
+		}
+		snprintf(resp, resp_cap,
+		    "OK path=%s bytes=%zu redacted=%u mac=%u ip=%u secret=%u path_red=%u telecom=%u truncated=%d\n",
+		    ctx->diag_export_path, res.bytes_written, res.stats.total,
+		    res.stats.mac_count, res.stats.ip_count,
+		    res.stats.kv_secret_count + res.stats.cred_url_count,
+		    res.stats.path_count, res.stats.telecom_id_count,
+		    res.truncated ? 1 : 0);
+		return;
+	}
+
 	snprintf(resp, resp_cap, "ERR %d unknown_command\n", EINVAL);
 }
 
@@ -943,7 +1025,7 @@ cli_print_usage(void)
 {
 	fprintf(stderr,
 	    "usage: annibale-settingsd [--daemon | apply-boot | dump | status | bootargs | "
-	    "get <key> | set <key> <val> | reset-group <group> | reset-all]\n");
+	    "export-diag [path] | get <key> | set <key> <val> | reset-group <group> | reset-all]\n");
 	return 2;
 }
 
@@ -1030,6 +1112,18 @@ main(int argc, char **argv)
 	}
 	if (strcmp(cmd, "reset-all") == 0) {
 		ann_settingsd_handle_request(&ctx, "RESET_ALL", resp, sizeof(resp));
+		fputs(resp, stdout);
+		return strncmp(resp, "OK", 2) == 0 ? 0 : 1;
+	}
+	if (strcmp(cmd, "export-diag") == 0 && (argc == 2 || argc == 3)) {
+		if (argc == 3) {
+			if (!ann_diag_export_path_allowed(argv[2])) {
+				fprintf(stderr, "invalid export path: %s\n", argv[2]);
+				return 1;
+			}
+			snprintf(ctx.diag_export_path, sizeof(ctx.diag_export_path), "%s", argv[2]);
+		}
+		ann_settingsd_handle_request(&ctx, "EXPORT_DIAG", resp, sizeof(resp));
 		fputs(resp, stdout);
 		return strncmp(resp, "OK", 2) == 0 ? 0 : 1;
 	}

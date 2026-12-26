@@ -144,12 +144,101 @@ render_piece(void *context, size_t i)
 	}
 }
 
+static bool
+stream_copy_recording_prop(struct stream *s, CFStringRef key, CFTypeRef *value_out)
+{
+	if (key_is(key, "VideoRecordingInProgress")) {
+		pthread_mutex_lock(&s->lock);
+		bool rec = s->recording_in_progress;
+		pthread_mutex_unlock(&s->lock);
+		*value_out = CFRetain(rec ? kCFBooleanTrue : kCFBooleanFalse);
+		return true;
+	}
+	if (key_is(key, "MaximumAllowedFrameRate")) {
+		pthread_mutex_lock(&s->lock);
+		double fps = s->max_allowed_fps > 0.0 ? s->max_allowed_fps : s->max_fps;
+		pthread_mutex_unlock(&s->lock);
+		*value_out = number_f(fps);
+		return true;
+	}
+	return false;
+}
+
+static bool
+stream_set_recording_prop(struct stream *s, CFStringRef key, CFTypeRef value)
+{
+	if (key_is(key, "VideoRecordingInProgress")) {
+		bool rec = false;
+		if (value != NULL && CFGetTypeID(value) == CFBooleanGetTypeID()) {
+			rec = CFBooleanGetValue(value);
+		} else if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			int64_t n = 0;
+			rec = CFNumberGetValue(value, kCFNumberSInt64Type, &n) && n != 0;
+		}
+		pthread_mutex_lock(&s->lock);
+		bool changed = (s->recording_in_progress != rec);
+		s->recording_in_progress = rec;
+		double fps = s->max_allowed_fps > s->max_fps ? s->max_allowed_fps : s->max_fps;
+		pthread_mutex_unlock(&s->lock);
+		if (changed) {
+			say("stream: video recording %s (pool cap %u)", rec ? "active" : "stopped",
+			    rec ? (fps >= 55.0 ? ANNIBALE_CAM_POOL_RECORD_60_CAP : ANNIBALE_CAM_POOL_RECORD_30_CAP) :
+			        ANNIBALE_CAM_POOL_STEADY_CAP);
+		}
+		return true;
+	}
+	if (key_is(key, "MaximumAllowedFrameRate")) {
+		double fps = 0.0;
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberGetValue(value, kCFNumberDoubleType, &fps);
+		}
+		pthread_mutex_lock(&s->lock);
+		s->max_allowed_fps = fps;
+		pthread_mutex_unlock(&s->lock);
+		say_once("stream: set", key, value);
+		return true;
+	}
+	return false;
+}
+
+static CFDictionaryRef
+pool_aux_threshold(uint32_t limit)
+{
+	static CFDictionaryRef aux_steady, aux_rec30, aux_rec60;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		CFNumberRef n6 = number_i(ANNIBALE_CAM_POOL_STEADY_CAP);
+		CFNumberRef n18 = number_i(ANNIBALE_CAM_POOL_RECORD_30_CAP);
+		CFNumberRef n32 = number_i(ANNIBALE_CAM_POOL_RECORD_60_CAP);
+		const void *k = kCVPixelBufferPoolAllocationThresholdKey;
+
+		aux_steady = CFDictionaryCreate(NULL, &k, (const void **)&n6, 1,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		aux_rec30 = CFDictionaryCreate(NULL, &k, (const void **)&n18, 1,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		aux_rec60 = CFDictionaryCreate(NULL, &k, (const void **)&n32, 1,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CFRelease(n6);
+		CFRelease(n18);
+		CFRelease(n32);
+	});
+	if (limit >= ANNIBALE_CAM_POOL_RECORD_60_CAP) {
+		return aux_rec60;
+	}
+	if (limit >= ANNIBALE_CAM_POOL_RECORD_30_CAP) {
+		return aux_rec30;
+	}
+	return aux_steady;
+}
+
 static CVPixelBufferRef
-output_buffer(struct output *out)
+output_buffer(struct stream *s, struct output *out, bool is_still)
 {
 	CVPixelBufferPoolRef pool = NULL;
 	CVPixelBufferRef pb = NULL;
 	CFTypeRef value = out->config != NULL ? CFDictionaryGetValue(out->config, CFSTR("BufferPool")) : NULL;
+	CFDictionaryRef aux = NULL;
 
 	/*
 	 * The graph makes the pool itself and hands it over in the output's configuration
@@ -169,7 +258,12 @@ output_buffer(struct output *out)
 		}
 		return NULL;
 	}
-	for (unsigned i = 0; CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb) != kCVReturnSuccess && i < HELD; i++) {
+	if (!is_still && s != NULL) {
+		double target_fps = s->max_allowed_fps > s->max_fps ? s->max_allowed_fps : s->max_fps;
+		uint32_t cap = annibale_cam_pool_limit(&s->pool_state, s->recording_in_progress, target_fps);
+		aux = pool_aux_threshold(cap);
+	}
+	for (unsigned i = 0; CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(NULL, pool, aux, &pb) != kCVReturnSuccess && i < HELD; i++) {
 		/* a pool that will not grow that far: the oldest picture kept is the one to have */
 		unsigned oldest = (out->held_next + i) % HELD;
 
@@ -275,9 +369,9 @@ struct shot_env {
 };
 
 static CVPixelBufferRef
-picture_buffer(struct output *out, uint32_t *pf, uint32_t *width, uint32_t *height)
+picture_buffer(struct stream *s, struct output *out, bool is_still, uint32_t *pf, uint32_t *width, uint32_t *height)
 {
-	CVPixelBufferRef pb = output_buffer(out);
+	CVPixelBufferRef pb = output_buffer(s, out, is_still);
 
 	if (pb == NULL) {
 		return NULL;
@@ -562,15 +656,14 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		timing->prepare = mach_absolute_time();
 		worker_stamp(timing, PREVIEW_PREPARE, timing->prepare);
 	}
-	CVPixelBufferRef pb = picture_buffer(out, &pf, &width, &height);
+	bool is_still = strncmp(out->name, "StillImage", 10) == 0;
+	CVPixelBufferRef pb = picture_buffer(s, out, is_still, &pf, &width, &height);
 	struct shot_env env;
-	bool is_still;
 	bool reused = false;
 
 	if (pb == NULL) {
 		return;
 	}
-	is_still = strncmp(out->name, "StillImage", 10) == 0;
 	if (timing != NULL) {
 		timing->render_begin = mach_absolute_time();
 	}
@@ -788,7 +881,7 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, uint3
 		s->still_pool[slot_idx].buf = nb;
 		s->still_pool[slot_idx].cap = frame_bytes;
 	}
-	CVPixelBufferRef pb = picture_buffer(out, &pf, &width, &height);
+	CVPixelBufferRef pb = picture_buffer(s, out, true, &pf, &width, &height);
 	if (pb == NULL) {
 		return NULL;
 	}
@@ -862,6 +955,7 @@ stream_start(CMBaseObjectRef o)
 	}
 	s->state = CAM_STREAM_ACTIVE;
 	s->frames = 0;
+	annibale_cam_pool_reset(&s->pool_state);
 	say("stream: the graph starts the stream (format %d)", s->format_index);
 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
 		s->state = CAM_STREAM_STOPPED;
@@ -898,6 +992,8 @@ stream_stop(CMBaseObjectRef o)
 	s->still_flash_wanted = false;
 	s->still_redeye_wanted = false;
 	s->stills_wanted = 0;
+	s->recording_in_progress = false;
+	annibale_cam_pool_reset(&s->pool_state);
 	pthread_mutex_unlock(&s->lock);
 	return 0;
 }

@@ -50,6 +50,7 @@
 #endif
 #include "camera_isp.h"
 #include "camera_device_native.inc"
+#include "camera_pool_policy.h"
 
 void annibale_camera_say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -466,7 +467,8 @@ struct stream {
 	pthread_mutex_t metadata_lock;  /* (not `lock': AddAttachmentsToSampleBuffer may come while a frame is given out) */
 	unsigned        stills_wanted;  /* photographs asked for by StillImageCaptureNow, not yet given */
 	int             format_index;
-	double          min_fps, max_fps;
+	double          min_fps, max_fps, max_allowed_fps;
+	struct annibale_cam_pool_state pool_state;
 	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
 	/*
 	 * ExposureBias: the exposure the user asked for over AE's, 2^EV in 1/256ths, 1 to 65535 -- as
@@ -493,9 +495,7 @@ struct stream {
 	bool            worker_started;
 	int             torch;
 	int             flash_mode;     /* 0 ForceFlashOff, 1 ForceFlashOn, 2 Auto */
-	bool            still_flash_wanted;
-	bool            still_redeye_wanted;
-	bool            flash_lit;
+	bool            still_flash_wanted, still_redeye_wanted, flash_lit, recording_in_progress;
 	float           last_lux, last_cct;
 	uint64_t        frames, stills_given;
 };
@@ -518,8 +518,9 @@ output_index(CFStringRef name)
 }
 
 static CFDictionaryRef stream_module_info(const struct stream *s);
-static CFDictionaryRef stream_raw_pool_requirements(const struct stream *s);
-static CFDictionaryRef stream_gdc_rects(const struct stream *s);
+static CFDictionaryRef stream_raw_pool_requirements(const struct stream *s), stream_gdc_rects(const struct stream *s);
+static bool stream_copy_recording_prop(struct stream *s, CFStringRef key, CFTypeRef *value_out),
+    stream_set_recording_prop(struct stream *s, CFStringRef key, CFTypeRef value);
 
 static OSStatus
 stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
@@ -686,7 +687,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		pthread_mutex_lock(&s->lock);
 		value = stream_gdc_rects(s);
 		pthread_mutex_unlock(&s->lock);
-	} else {
+	} else if (!stream_copy_recording_prop(s, key, &value)) {
 		say_once("stream: no answer for", key, NULL);
 		return ERR_NOT_AVAILABLE;
 	}
@@ -806,6 +807,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		say_once("stream: set", key, value);
 		return 0;
 	}
+	if (stream_set_recording_prop(s, key, value)) return 0;
 	if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled") || key_is(key, "VideoOutputHandlers")) {
 		bool configs = key_is(key, "VideoOutputConfigurations"), enabled = key_is(key, "VideoOutputsEnabled");
 

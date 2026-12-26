@@ -36,9 +36,18 @@ static const uint8_t kAnnexB_IDR[] = {
     0x00, 0x00, 0x00, 0x01, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0,
     0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x10, 0xff
 };
+/* Valid 11-byte High-profile 128x96 SPS with VUI (no timing info) + PPS + AUD + IDR for ftvc VUI timing & AUD strip tests. */
+static const uint8_t kAnnexB_FTVC_IDR[] = {
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1e, 0xac, 0x2c, 0xac, 0x20, 0xda, 0x00, 0x80,
+    0x00, 0x00, 0x00, 0x01, 0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0,
+    0x00, 0x00, 0x00, 0x01, 0x09, 0x10,
+    0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x10, 0xff
+};
 static const uint8_t kAnnexB_P[] = {
     0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x24, 0x6c, 0x41
 };
+static bool g_use_ftvc_idr = false;
+static uint8_t g_last_input_y0 = 0, g_last_input_y1 = 0, g_last_input_u0 = 0, g_last_input_v0 = 0;
 
 static int avc_sys_open(const char *path, int flags, ...) {
     (void)flags;
@@ -69,9 +78,16 @@ static int avc_sys_ioctl(int fd, unsigned long req, ...) {
     if (req == IRIS_IOC_ENCODE_FRAME) {
         auto *f = static_cast<iris_encode_frame *>(arg);
         g_last_frame = *f;
+        const uint8_t *yp = (const uint8_t *)f->y;
+        const uint8_t *uvp = (const uint8_t *)f->uv;
+        g_last_input_y0 = yp[0];
+        g_last_input_y1 = yp[1];
+        g_last_input_u0 = uvp[0];
+        g_last_input_v0 = uvp[1];
         g_encode_calls++;
-        const uint8_t *src = (g_encode_calls == 1 || (f->flags & IRIS_ENCODE_FORCE_IDR)) ? kAnnexB_IDR : kAnnexB_P;
-        size_t len = (g_encode_calls == 1 || (f->flags & IRIS_ENCODE_FORCE_IDR)) ? sizeof(kAnnexB_IDR) : sizeof(kAnnexB_P);
+        bool want_idr = (g_encode_calls == 1 || (f->flags & IRIS_ENCODE_FORCE_IDR));
+        const uint8_t *src = want_idr ? (g_use_ftvc_idr ? kAnnexB_FTVC_IDR : kAnnexB_IDR) : kAnnexB_P;
+        size_t len = want_idr ? (g_use_ftvc_idr ? sizeof(kAnnexB_FTVC_IDR) : sizeof(kAnnexB_IDR)) : sizeof(kAnnexB_P);
         memcpy((void *)f->output, src, len);
         f->bytes = (uint32_t)len;
         return 0;
@@ -103,6 +119,11 @@ static CFDictionaryRef g_pb_attrs = nullptr;
 static OSStatus g_emit_status = -1;
 static int g_emit_count = 0;
 static bool g_last_emitted_not_sync = false;
+static CFTypeRef g_last_depends_on_others = nullptr;
+static uint8_t g_last_payload[256];
+static size_t g_last_payload_len = 0;
+static size_t g_last_sps_len = 0;
+static CMTime g_last_duration = kCMTimeZero;
 
 CFTypeID VTVideoEncoderGetClassID(void) { return 0x1234; }
 
@@ -131,11 +152,33 @@ OSStatus VTEncoderSessionEmitEncodedFrame(void *, void *, OSStatus status, VTEnc
     g_emit_status = status;
     g_emit_count++;
     g_last_emitted_not_sync = false;
+    g_last_depends_on_others = nullptr;
+    g_last_payload_len = 0;
+    g_last_sps_len = 0;
+    g_last_duration = kCMTimeZero;
     if (status == noErr && sbuf) {
+        g_last_duration = CMSampleBufferGetDuration(sbuf);
         CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sbuf, false);
         if (atts && CFArrayGetCount(atts) > 0) {
             CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(atts, 0);
             g_last_emitted_not_sync = CFDictionaryGetValue(d, kCMSampleAttachmentKey_NotSync) == kCFBooleanTrue;
+            g_last_depends_on_others = CFDictionaryGetValue(d, kCMSampleAttachmentKey_DependsOnOthers);
+        }
+        CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sbuf);
+        if (bb) {
+            size_t len = CMBlockBufferGetDataLength(bb);
+            if (len <= sizeof(g_last_payload)) {
+                CMBlockBufferCopyDataBytes(bb, 0, len, g_last_payload);
+                g_last_payload_len = len;
+            }
+        }
+        CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sbuf);
+        if (fmt) {
+            const uint8_t *sps = nullptr;
+            size_t sps_len = 0;
+            if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, &sps, &sps_len, nullptr, nullptr) == noErr) {
+                g_last_sps_len = sps_len;
+            }
         }
     }
     return noErr;
@@ -417,13 +460,87 @@ int main(void) {
 
         assert(encode(obj, (void *)2, pb_v, CMTimeMake(0, 30), CMTimeMake(1, 30), nullptr) == noErr);
         assert(g_open_enc_calls == 1 && g_encode_calls == 1 && g_emit_count == 1 && g_emit_status == noErr);
-        assert(!g_last_emitted_not_sync);
+        assert(!g_last_emitted_not_sync && g_last_depends_on_others == kCFBooleanFalse);
         assert(g_last_params.session.width == 128 && g_last_params.session.height == 96);
         assert(g_last_params.bitrate == 12000000 && g_last_params.fps == 30 && g_last_params.key_interval == 60);
 
         assert(encode(obj, (void *)3, pb_f, CMTimeMake(1, 30), CMTimeMake(1, 30), nullptr) == noErr);
         assert(g_open_enc_calls == 1 && g_encode_calls == 2 && g_emit_count == 2 && g_emit_status == noErr);
-        assert(g_last_emitted_not_sync);
+        assert(g_last_emitted_not_sync && g_last_depends_on_others == kCFBooleanTrue);
+
+        /* 8b. AirPlay / AVConference contracts: EncoderFirstMbInRecvSlices, UserFrameType=3, SetDPB, NegotiationDetails */
+        NSDictionary *sliceLoss = @{@"EncoderFirstMbInRecvSlices": @[@0]};
+        assert(encode(obj, (void *)4, pb_v, CMTimeMake(2, 30), CMTimeMake(1, 30), (__bridge CFDictionaryRef)sliceLoss) == noErr);
+        assert((g_last_frame.flags & IRIS_ENCODE_FORCE_IDR) != 0);
+        assert(!g_last_emitted_not_sync && g_last_depends_on_others == kCFBooleanFalse);
+
+        NSDictionary *userFt3 = @{@"UserFrameType": @3};
+        assert(encode(obj, (void *)5, pb_v, CMTimeMake(3, 30), CMTimeMake(1, 30), (__bridge CFDictionaryRef)userFt3) == noErr);
+        assert((g_last_frame.flags & IRIS_ENCODE_FORCE_IDR) != 0);
+
+        NSDictionary *setDpb = @{@"SetDPB": @1};
+        assert(encode(obj, (void *)6, pb_v, CMTimeMake(4, 30), CMTimeMake(1, 30), (__bridge CFDictionaryRef)setDpb) == noErr);
+        assert((g_last_frame.flags & IRIS_ENCODE_FORCE_IDR) != 0);
+
+        /* NegotiationDetails: "FLS" does not pad; non-FLS appends trailing 0x00 and increments AVCC length */
+        assert(set(obj, CFSTR("NegotiationDetails"), CFSTR("FLS")) == noErr);
+        assert(encode(obj, (void *)7, pb_v, CMTimeMake(5, 30), CMTimeMake(1, 30), nullptr) == noErr);
+        assert(g_last_payload_len == 4 + 5 && ntohl(*(uint32_t *)g_last_payload) == 5u);
+
+        assert(set(obj, CFSTR("NegotiationDetails"), CFSTR("FLS=1,V2")) == noErr);
+        assert(encode(obj, (void *)8, pb_v, CMTimeMake(6, 30), CMTimeMake(1, 30), nullptr) == noErr);
+        assert(g_last_payload_len == 4 + 5 + 1 && ntohl(*(uint32_t *)g_last_payload) == 6u && g_last_payload[9] == 0u);
+        assert(set(obj, CFSTR("NegotiationDetails"), (__bridge CFTypeRef)@123) == kVTParameterErr);
+
+        /* 8c. 60 fps AverageNonDroppableFrameRate + ExpectedFrameRate */
+        assert(set(obj, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFTypeRef)@60) == noErr);
+        assert(set(obj, CFSTR("AverageNonDroppableFrameRate"), (__bridge CFTypeRef)@(60.0)) == noErr);
+        assert(encode(obj, (void *)9, pb_v, CMTimeMake(7, 60), CMTimeMake(1, 60), nullptr) == noErr);
+        assert(g_last_params.fps == 60);
+
+        /* 9. FTVC encoder: registration, 420f->420v conversion, SPS VUI timing, AUD strip, kCMTimeInvalid duration */
+        assert(annibale_register_ftvc() == noErr);
+        assert(g_reg_codec == 0x66747663u);
+        NSDictionary *ftvcReg = (__bridge NSDictionary *)g_reg_info;
+        assert([ftvcReg[@"CMClassImplementationID"] isEqualToString:@"org.hackios.ftvc.iris"]);
+        assert([ftvcReg[(id)kVTVideoEncoder_Rating] isEqual:@1000000]);
+
+        CFTypeRef ftvc = nullptr;
+        assert(g_reg_create(0x66747663u, kCFAllocatorDefault, &ftvc) == noErr && ftvc != nullptr);
+        assert(start(ftvc, &dummy_session, dims, nullptr) == noErr);
+        NSDictionary *ftvcAttrs = (__bridge NSDictionary *)g_pb_attrs;
+        NSArray *ftvcPfs = ftvcAttrs[(id)kCVPixelBufferPixelFormatTypeKey];
+        assert([ftvcPfs containsObject:@(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)]);
+        assert([ftvcPfs containsObject:@(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)]);
+        assert(set(ftvc, CFSTR("PixelTransferProperties"), (__bridge CFTypeRef)@{}) == noErr);
+        assert(set(ftvc, CFSTR("ColorPrimaries"), CFSTR("ITU_R_709_2")) == noErr);
+
+        /* Fill pb_f with full-range endpoints (Y=0,255; UV=0,255) and verify 420f->420v conversion (Y=16,235; UV=16,240). */
+        CVPixelBufferLockBaseAddress(pb_f, 0);
+        uint8_t *fy = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb_f, 0);
+        uint8_t *fuv = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb_f, 1);
+        fy[0] = 0; fy[1] = 255;
+        fuv[0] = 0; fuv[1] = 255;
+        CVPixelBufferUnlockBaseAddress(pb_f, 0);
+
+        g_use_ftvc_idr = true;
+        g_encode_calls = 0;
+        assert(encode(ftvc, (void *)10, pb_f, CMTimeMake(100, 1000), kCMTimeInvalid, nullptr) == noErr);
+        assert(g_last_input_y0 == 16 && g_last_input_y1 == 235);
+        assert(g_last_input_u0 == 16 && g_last_input_v0 == 240);
+        assert(CMTIME_IS_INVALID(g_last_duration));
+        assert(!g_last_emitted_not_sync && g_last_depends_on_others == kCFBooleanFalse);
+        /* AUD (0x09 0x10) must be stripped leaving only the 6-byte IDR slice (4-byte len + 6 bytes = 10 bytes). */
+        assert(g_last_payload_len == 10u && ntohl(*(uint32_t *)g_last_payload) == 6u);
+        /* SPS VUI timing injected: original untimed SPS was 11 bytes, timed SPS adds 65 VUI bits (>= 19 bytes). */
+        assert(g_last_sps_len >= 19u);
+        g_use_ftvc_idr = false;
+
+        assert(invalidate(ftvc) == noErr);
+        finalize(ftvc);
+        auto *fftvc = (FakeCMObject *)ftvc;
+        free(fftvc->storage);
+        free(fftvc);
 
         CVPixelBufferRelease(pb_v);
         CVPixelBufferRelease(pb_f);
@@ -436,7 +553,7 @@ int main(void) {
         free(fobj);
         if (g_reg_info) CFRelease(g_reg_info);
         if (g_pb_attrs) CFRelease(g_pb_attrs);
-        assert(g_close_sess_calls == 1 && g_close_calls == 1);
+        assert(g_close_sess_calls == 3 && g_close_calls == 3);
     }
     return 0;
 }
@@ -464,6 +581,7 @@ class VideoToolboxAVCTest(unittest.TestCase):
                     f"-I{IRIS_SYS_DIR}",
                     str(mm),
                     "-framework", "Foundation",
+                    "-framework", "Accelerate",
                     "-framework", "CoreFoundation",
                     "-framework", "CoreMedia",
                     "-framework", "CoreVideo",

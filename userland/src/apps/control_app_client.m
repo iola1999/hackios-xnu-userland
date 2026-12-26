@@ -279,9 +279,10 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		if (errOut != NULL) *errOut = [NSString stringWithFormat:@"套接字创建失败 (%d)", errno];
 		return nil;
 	}
-	struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	struct timeval tv_rcv = { .tv_sec = 5, .tv_usec = 0 };
+	struct timeval tv_snd = { .tv_sec = 2, .tv_usec = 0 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_rcv, sizeof(tv_rcv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv_snd, sizeof(tv_snd));
 
 	struct sockaddr_un addr;
 	memset(&addr, 0, sizeof(addr));
@@ -554,6 +555,66 @@ parse_kv_int(const char *line, const char *prefix, int *outVal)
 		if (completion != nil) {
 			dispatch_async(dispatch_get_main_queue(), ^{
 				completion(ok, ok, NO, msg);
+			});
+		}
+	});
+}
+
+- (void)exportDiagnosticWithCompletion:(AnnibaleDiagCompletion)completion
+{
+	dispatch_async(_ioQueue, ^{
+		AnnibaleDiagExportResult *res = [[AnnibaleDiagExportResult alloc] init];
+		res.path = @"";
+		NSString *err = nil;
+		NSString *resp = [self sendCommandLocked:@"EXPORT_DIAG" errorOut:&err];
+		if (resp != nil && [resp hasPrefix:@"OK "]) {
+			const char *cstr = resp.UTF8String;
+			const char *p = strstr(cstr, "path=");
+			if (p != NULL) {
+				p += 5;
+				const char *end = strpbrk(p, " \r\n");
+				size_t plen = (end != NULL) ? (size_t)(end - p) : strlen(p);
+				res.path = [[NSString alloc] initWithBytes:p length:plen encoding:NSUTF8StringEncoding] ?: @"";
+			}
+			int bytes = 0, red = 0, mac = 0, ip = 0, sec = 0, pred = 0, tel = 0, trunc = 0;
+			(void)parse_kv_int(cstr, "bytes=", &bytes);
+			(void)parse_kv_int(cstr, "redacted=", &red);
+			(void)parse_kv_int(cstr, "mac=", &mac);
+			(void)parse_kv_int(cstr, "ip=", &ip);
+			(void)parse_kv_int(cstr, "secret=", &sec);
+			(void)parse_kv_int(cstr, "path_red=", &pred);
+			(void)parse_kv_int(cstr, "telecom=", &tel);
+			(void)parse_kv_int(cstr, "truncated=", &trunc);
+			res.bytes = (bytes > 0) ? (NSUInteger)bytes : 0;
+			res.redactedTotal = (red > 0) ? (uint32_t)red : 0;
+			res.redactedMac = (mac > 0) ? (uint32_t)mac : 0;
+			res.redactedIp = (ip > 0) ? (uint32_t)ip : 0;
+			res.redactedSecret = (sec > 0) ? (uint32_t)sec : 0;
+			res.redactedPath = (pred > 0) ? (uint32_t)pred : 0;
+			res.redactedTelecom = (tel > 0) ? (uint32_t)tel : 0;
+			res.truncated = (trunc != 0);
+			if (res.path.length > 0) {
+				NSError *readErr = nil;
+				res.content = [NSString stringWithContentsOfFile:res.path
+				                                        encoding:NSUTF8StringEncoding
+				                                           error:&readErr];
+				if (res.content == nil && readErr != nil) {
+					res.errorMessage = readErr.localizedDescription;
+				}
+			}
+			res.ok = (res.content != nil);
+			if (!res.ok && res.errorMessage == nil) {
+				res.errorMessage = @"无法读取脱敏诊断文件";
+			}
+			self->_lastError = res.ok ? nil : res.errorMessage;
+		} else {
+			res.ok = NO;
+			res.errorMessage = err ?: (resp ?: @"导出诊断报告失败");
+			self->_lastError = res.errorMessage;
+		}
+		if (completion != nil) {
+			dispatch_async(dispatch_get_main_queue(), ^{
+				completion(res);
 			});
 		}
 	});

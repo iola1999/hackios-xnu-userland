@@ -432,6 +432,11 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		cp src/gfx/metal_plugin.plist root/lib/AnnibaleMetal.bundle/Info.plist
 	fi
 
+	if [ -f obj/H264H7.videoencoder ]; then
+		mkdir -p root/lib/VideoEncoders
+		cp obj/H264H7.videoencoder root/lib/VideoEncoders/H264H7.videoencoder
+	fi
+
 	if [ -n "$GL" ]; then
 		cp obj/libOSMesa.8.dylib root/lib/
 		cp obj/gl_test root/bin/
@@ -750,6 +755,8 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/$DSC ] &&
 	mkdir -p sysroot/System/Library/Extensions
 	ln -sf /annibale/lib/AnnibaleMetal.bundle sysroot/System/Library/Extensions/AnnibaleMetal.bundle
 	[ -f root/lib/libBKDM1.dylib ] && ln -sf /annibale/lib/libBKDM1.dylib sysroot/usr/lib/libBKDM1.dylib
+	mkdir -p sysroot/System/Library/VideoEncoders
+	[ -f root/lib/VideoEncoders/H264H7.videoencoder ] && ln -sf /annibale/lib/VideoEncoders/H264H7.videoencoder sysroot/System/Library/VideoEncoders/H264H7.videoencoder
 
 	mkdir -p sysroot/System/Cryptexes
 	rm -rf sysroot/System/Cryptexes/OS sysroot/System/Cryptexes/App

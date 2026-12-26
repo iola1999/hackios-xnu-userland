@@ -22,6 +22,9 @@ USERLAND_DIR = Path(__file__).resolve().parent
 DEFAULT_DRV = Path("../../hackios-xnu-kernel/tools/userland-driver")
 if not (USERLAND_DIR / DEFAULT_DRV).is_dir():
     DEFAULT_DRV = Path("../tools/userland-driver")
+IRIS_SYS_DIR = Path("../../hackios-xnu-kernel/xnu/files/bsd/sys")
+if not (USERLAND_DIR / IRIS_SYS_DIR).is_dir():
+    IRIS_SYS_DIR = Path("../xnu/files/bsd/sys")
 
 if sys.platform == "darwin":
     CLANG_CMD = ["/usr/bin/xcrun", "-sdk", "iphoneos", "clang"]
@@ -119,7 +122,11 @@ TARGETS = [
     {
         "name": "annibale-settingsd",
         "type": "exe",
-        "sources": ["src/apps/annibale_settings_core.c", "src/apps/annibale_settingsd.c"],
+        "sources": [
+            "src/apps/annibale_settings_core.c",
+            "src/apps/annibale_diag_export.c",
+            "src/apps/annibale_settingsd.c",
+        ],
         "flags": ["-O1", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "IOKit"],
     },
     {
@@ -130,6 +137,7 @@ TARGETS = [
             "src/apps/control_app_client.m",
             "src/apps/control_app_fod_vc.m",
             "src/apps/control_app_island_vc.m",
+            "src/apps/control_app_diag_vc.m",
             "src/apps/control_app_main.m",
         ],
         "flags": ["-O1", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "QuartzCore"],
@@ -288,6 +296,18 @@ TARGETS = [
         "install_name": "/annibale/lib/libannibale-vt.dylib",
         "sources": ["src/inject/videotoolbox_iris.c"],
         "flags": ["-Os", "-Wno-four-char-constants", "-framework", "CoreFoundation", "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "VideoToolbox", "-framework", "IOSurface"],
+    },
+    {
+        "name": "H264H7.videoencoder",
+        "type": "dylib",
+        "install_name": "/System/Library/VideoEncoders/H264H7.videoencoder",
+        "sources": ["src/inject/h264h7_plugin.c", "src/inject/videotoolbox_avc.mm"],
+        "flags": [
+            "-Os", "-Wall", "-Wextra", "-Werror", "-Wno-four-char-constants", "-DANNIBALE_AVC",
+            "-Wl,-not_for_dyld_shared_cache", f"-iquote{IRIS_SYS_DIR}",
+            "-framework", "CoreFoundation", "-framework", "CoreMedia", "-framework", "CoreVideo",
+            "-framework", "VideoToolbox", "-framework", "Accelerate", "-framework", "Foundation",
+        ],
     },
     {
         "name": "video_decode_test",

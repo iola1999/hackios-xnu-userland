@@ -35,11 +35,13 @@ USERLAND = ROOT / "userland"
 
 CORE_H = APPS / "annibale_settings_core.h"
 CORE_C = APPS / "annibale_settings_core.c"
+DIAG_C = APPS / "annibale_diag_export.c"
 DAEMON_C = APPS / "annibale_settingsd.c"
 FOD_H = APPS / "annibale_fod_render.h"
 CLIENT_M = APPS / "control_app_client.m"
 FOD_VC_M = APPS / "control_app_fod_vc.m"
 ISLAND_VC_M = APPS / "control_app_island_vc.m"
+DIAG_VC_M = APPS / "control_app_diag_vc.m"
 MAIN_M = APPS / "control_app_main.m"
 
 HOST_HARNESS_C = r'''
@@ -646,7 +648,7 @@ def verify_iphoneos_arm64e_compile(tmpdir: Path) -> None:
     daemon_bin = tmpdir / "annibale-settingsd"
     subprocess.run(
         clang + ["-framework", "CoreFoundation", "-framework", "IOKit",
-                 str(CORE_C), str(DAEMON_C), "-o", str(daemon_bin)],
+                 str(CORE_C), str(DIAG_C), str(DAEMON_C), "-o", str(daemon_bin)],
         check=True,
     )
     assert daemon_bin.stat().st_size > 16384
@@ -656,7 +658,8 @@ def verify_iphoneos_arm64e_compile(tmpdir: Path) -> None:
     subprocess.run(
         clang + ["-fobjc-arc", "-framework", "UIKit", "-framework", "CoreGraphics",
                  "-framework", "QuartzCore",
-                 str(CORE_C), str(CLIENT_M), str(FOD_VC_M), str(ISLAND_VC_M), str(MAIN_M),
+                 str(CORE_C), str(CLIENT_M), str(FOD_VC_M), str(ISLAND_VC_M),
+                 str(DIAG_VC_M), str(MAIN_M),
                  "-o", str(app_bin)],
         check=True,
     )
@@ -677,7 +680,7 @@ def main() -> None:
         subprocess.run(
             ["clang", "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-pthread",
-             f"-I{APPS}", str(CORE_C), str(harness), "-o", str(binary)],
+             f"-I{APPS}", str(CORE_C), str(DIAG_C), str(harness), "-o", str(binary)],
             check=True,
         )
         subprocess.run([str(binary), str(tmpdir), sd], check=True)

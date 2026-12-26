@@ -747,6 +747,7 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 {
 	NSInteger ls = [self logicalSection:section];
 	if (ls == 0) return 3;
+	if (ls == 1) return 2;
 	return 1;
 }
 
@@ -803,11 +804,16 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 		cfg.secondaryText = [NSString stringWithUTF8String:ann_fod_style_title(f.style)];
 		cfg.image = [UIImage systemImageNamed:@"touchid"];
 		cfg.imageProperties.tintColor = UIColor.systemCyanColor;
-	} else if (ls == 1) {
+	} else if (ls == 1 && indexPath.row == 0) {
 		cfg.text = @"常规硬件与系统特性";
 		cfg.secondaryText = @"天气、Wi-Fi、外设";
 		cfg.image = [UIImage systemImageNamed:@"switch.2"];
 		cfg.imageProperties.tintColor = UIColor.systemBlueColor;
+	} else if (ls == 1 && indexPath.row == 1) {
+		cfg.text = @"导出脱敏诊断报告";
+		cfg.secondaryText = @"一键脱敏与分享";
+		cfg.image = [UIImage systemImageNamed:@"doc.text.magnifyingglass"];
+		cfg.imageProperties.tintColor = UIColor.systemTealColor;
 	} else {
 		cfg.text = @"开发者与实验选项";
 		cfg.secondaryText = client.stagedBootargs.length > 0 ? @"已配置" : @"默认";
@@ -829,10 +835,12 @@ FormatIntSettingValue(const struct ann_setting_desc *d, int32_t val)
 		[self.navigationController pushViewController:[[AnnibaleIslandViewController alloc] init] animated:YES];
 	} else if (ls == 0 && indexPath.row == 2) {
 		[self.navigationController pushViewController:[[AnnibaleFODViewController alloc] init] animated:YES];
-	} else if (ls == 1) {
+	} else if (ls == 1 && indexPath.row == 0) {
 		[self.navigationController pushViewController:
 		    [[AnnibaleCatalogSectionViewController alloc] initWithGroup:ANN_GROUP_GENERAL title:@"常规硬件与系统特性"]
 		    animated:YES];
+	} else if (ls == 1 && indexPath.row == 1) {
+		[self.navigationController pushViewController:[[AnnibaleDiagViewController alloc] init] animated:YES];
 	} else if (ls == 2) {
 		[self.navigationController pushViewController:
 		    [[AnnibaleCatalogSectionViewController alloc] initWithGroup:ANN_GROUP_DEVELOPER title:@"开发者与实验选项"]

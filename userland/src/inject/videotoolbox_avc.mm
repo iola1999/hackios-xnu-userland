@@ -1,7 +1,9 @@
-/* 23G90 AVC encoder. VideoToolbox owns the session and frame tokens. */
+/* 23G90 AVC/FTVC encoder. VideoToolbox owns the session and frame tokens. */
+#import <Accelerate/Accelerate.h>
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <math.h>
+#include "annibale_avc_vui.h"
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
 #define AVC_PTRAUTH_FUNC(disc) __ptrauth(ptrauth_key_asia, 1, disc)
@@ -65,6 +67,15 @@ static CFStringRef const kKeyTemporalNoiseReduction = CFSTR("EnableMCTF");
 static CFStringRef const kKeyMinAllowedFrameQP = CFSTR("MinAllowedFrameQP");
 static CFStringRef const kKeyMaxAllowedFrameQP = CFSTR("MaxAllowedFrameQP");
 static CFStringRef const kKeyFigThreadPriority = CFSTR("FigThreadPriority");
+static CFStringRef const kKeyNegotiationDetails = CFSTR("NegotiationDetails");
+static CFStringRef const kKeyEncoderFirstMbInRecvSlices = CFSTR("EncoderFirstMbInRecvSlices");
+static CFStringRef const kKeyUserFrameType = CFSTR("UserFrameType");
+static CFStringRef const kKeySetDPB = CFSTR("SetDPB");
+static CFStringRef const kKeyPixelTransferProperties = CFSTR("PixelTransferProperties");
+static CFStringRef const kKeyColorPrimaries = CFSTR("ColorPrimaries");
+static CFStringRef const kKeyTransferFunction = CFSTR("TransferFunction");
+static CFStringRef const kKeyYCbCrMatrix = CFSTR("YCbCrMatrix");
+static constexpr CMVideoCodecType kCodecFTVC = 0x66747663u; /* 'ftvc' */
 
 struct Encoder {
     void *session;
@@ -76,10 +87,13 @@ struct Encoder {
     uint32_t sid;
     uint8_t *output;
 #endif
+    uint8_t *nv12_video;
+    size_t nv12_video_cap;
     CMVideoDimensions size;
     CMVideoFormatDescriptionRef format;
     CFStringRef profile_level;
     CFStringRef entropy_mode;
+    CFStringRef negotiation_details;
     CFArrayRef data_rate_limits;
     double interval_duration;
     double fps_target_for_avg_bitrate;
@@ -92,6 +106,8 @@ struct Encoder {
     int min_frame_qp;
     int max_frame_qp;
     int fig_thread_priority;
+    bool is_ftvc;
+    bool append_feature_flags;
     bool realtime;
     bool prioritize_speed;
     bool max_power_efficiency;
@@ -264,6 +280,9 @@ void stop(Encoder *e)
 #endif
     if (e->format) CFRelease(e->format);
     e->format = nullptr;
+    free(e->nv12_video);
+    e->nv12_video = nullptr;
+    e->nv12_video_cap = 0;
 }
 
 OSStatus invalidate(CFTypeRef object)
@@ -286,6 +305,10 @@ void finalize(CFTypeRef object)
         CFRelease(e->entropy_mode);
         e->entropy_mode = nullptr;
     }
+    if (e->negotiation_details) {
+        CFRelease(e->negotiation_details);
+        e->negotiation_details = nullptr;
+    }
     if (e->data_rate_limits) {
         CFRelease(e->data_rate_limits);
         e->data_rate_limits = nullptr;
@@ -303,9 +326,13 @@ OSStatus start(CFTypeRef object, void *session, CMVideoDimensions size, CFDictio
     Encoder *e = storage(object);
     e->session = session;
     e->size = size;
+    id pfValue = e->is_ftvc ?
+        @[@(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+          @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)] :
+        @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
     NSDictionary *attributes = @{
         (id)kCVPixelBufferWidthKey: @(size.width), (id)kCVPixelBufferHeightKey: @(size.height),
-        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+        (id)kCVPixelBufferPixelFormatTypeKey: pfValue,
         (id)kCVPixelBufferBytesPerRowAlignmentKey: @(128),
         (id)kCVPixelBufferPlaneAlignmentKey: @(4096),
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
@@ -361,6 +388,9 @@ OSStatus sample(Encoder *e, const uint8_t *data, size_t bytes, CMTime pts, CMTim
     size_t lengths[2] = {};
     NSMutableData *payload = [NSMutableData data];
     bool idr = false, picture = false;
+    bool has_last_nal = false;
+    size_t last_nal_len_off = 0;
+    uint32_t last_nal_bytes = 0;
     size_t pos = 0;
     while (pos < bytes) {
         size_t zeros = pos;
@@ -376,21 +406,44 @@ OSStatus sample(Encoder *e, const uint8_t *data, size_t bytes, CMTime pts, CMTim
         if (type == 7 || type == 8) {
             sets[type - 7] = data + begin;
             lengths[type - 7] = end - begin;
+        } else if (e->is_ftvc && type == 9) {
+            continue;
         } else {
             picture |= type == 1 || type == 5;
             idr |= type == 5;
-            uint32_t length = htonl((uint32_t)(end - begin));
+            uint32_t nal_bytes = (uint32_t)(end - begin);
+            uint32_t length = htonl(nal_bytes);
+            last_nal_len_off = payload.length;
+            last_nal_bytes = nal_bytes;
+            has_last_nal = true;
             [payload appendBytes:&length length:4];
             [payload appendBytes:data + begin length:end - begin];
         }
     }
     if (!picture || !!sets[0] != !!sets[1]) return kVTVideoEncoderMalfunctionErr;
     if (sets[0] && sets[1]) {
+        uint8_t timed_sps[384];
+        const uint8_t *param_ptrs[2] = { sets[0], sets[1] };
+        size_t param_lens[2] = { lengths[0], lengths[1] };
+        if (e->is_ftvc) {
+            size_t tn = annibale_avc_sps_inject_vui_timing(sets[0], lengths[0],
+                (uint32_t)(e->fps > 0 ? e->fps : 30), timed_sps, sizeof(timed_sps));
+            if (tn > 0) {
+                param_ptrs[0] = timed_sps;
+                param_lens[0] = tn;
+            }
+        }
         CMVideoFormatDescriptionRef format = nullptr;
-        OSStatus err = CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, sets, lengths, 4, &format);
+        OSStatus err = CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, param_ptrs, param_lens, 4, &format);
         if (err) return err;
         if (e->format) CFRelease(e->format);
         e->format = format;
+    }
+    if (e->append_feature_flags && has_last_nal) {
+        uint32_t padded_len = htonl(last_nal_bytes + 1u);
+        uint8_t zero = 0u;
+        [payload replaceBytesInRange:NSMakeRange(last_nal_len_off, 4) withBytes:&padded_len];
+        [payload appendBytes:&zero length:1];
     }
     size_t size = payload.length;
     if (!e->format || !size) return kVTVideoEncoderMalfunctionErr;
@@ -398,16 +451,70 @@ OSStatus sample(Encoder *e, const uint8_t *data, size_t bytes, CMTime pts, CMTim
     OSStatus err = CMBlockBufferCreateWithMemoryBlock(NULL, NULL, size, NULL, NULL, 0, size, 0, &block);
     if (err) return err;
     err = CMBlockBufferReplaceDataBytes(payload.bytes, block, 0, size);
-    CMSampleTimingInfo timing = {duration, pts, pts};
+    CMSampleTimingInfo timing = {duration, pts, e->is_ftvc ? kCMTimeInvalid : pts};
     if (!err) err = CMSampleBufferCreateReady(NULL, block, e->format, 1, 1, &timing, 1, &size, out);
     CFRelease(block);
-    if (!err && !idr) {
+    if (!err) {
         CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(*out, true);
         if (!attachments || !CFArrayGetCount(attachments)) return kVTAllocationFailedErr;
-        CFDictionarySetValue((CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0),
-                             kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+        CFMutableDictionaryRef info = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+        CFDictionarySetValue(info, kCMSampleAttachmentKey_DependsOnOthers,
+                             idr ? kCFBooleanFalse : kCFBooleanTrue);
+        if (!idr) {
+            CFDictionarySetValue(info, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+        }
     }
     return err;
+}
+
+bool wants_idr_frame(CFDictionaryRef properties)
+{
+    if (!properties) return false;
+    CFTypeRef fk = CFDictionaryGetValue(properties, kVTEncodeFrameOptionKey_ForceKeyFrame);
+    if (fk == kCFBooleanTrue) return true;
+    if (fk && CFGetTypeID(fk) == CFNumberGetTypeID()) {
+        int v = 0;
+        if (CFNumberGetValue((CFNumberRef)fk, kCFNumberIntType, &v) && v != 0) return true;
+    }
+    if (CFDictionaryGetValue(properties, kKeyEncoderFirstMbInRecvSlices) != nullptr) return true;
+    if (CFDictionaryGetValue(properties, kKeySetDPB) != nullptr) return true;
+    CFTypeRef uft = CFDictionaryGetValue(properties, kKeyUserFrameType);
+    if (uft && CFGetTypeID(uft) == CFNumberGetTypeID()) {
+        int ft = 0;
+        if (CFNumberGetValue((CFNumberRef)uft, kCFNumberIntType, &ft) && ft == 3) return true;
+    }
+    return false;
+}
+
+bool convert_full_nv12_to_video(Encoder *e, const uint8_t *y_src, size_t y_stride,
+    const uint8_t *uv_src, size_t uv_stride, int w, int h)
+{
+    static uint8_t y_lut[256], uv_lut[256];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        annibale_nv12_full_to_video_lut_init(y_lut, uv_lut);
+    });
+    size_t y_bytes = (size_t)w * (size_t)h;
+    size_t need = y_bytes + y_bytes / 2u;
+    if (e->nv12_video_cap < need) {
+        uint8_t *buf = static_cast<uint8_t *>(realloc(e->nv12_video, need));
+        if (!buf) return false;
+        e->nv12_video = buf;
+        e->nv12_video_cap = need;
+    }
+    uint8_t *y_dst = e->nv12_video;
+    uint8_t *uv_dst = e->nv12_video + y_bytes;
+    vImage_Buffer yin = { (void *)y_src, (vImagePixelCount)h, (vImagePixelCount)w, y_stride };
+    vImage_Buffer yout = { y_dst, (vImagePixelCount)h, (vImagePixelCount)w, (size_t)w };
+    if (vImageTableLookUp_Planar8(&yin, &yout, y_lut, kvImageNoFlags) != kvImageNoError) {
+        annibale_nv12_apply_lut_scalar(y_src, y_stride, y_dst, (size_t)w, (size_t)w, (size_t)h, y_lut);
+    }
+    vImage_Buffer uvin = { (void *)uv_src, (vImagePixelCount)(h / 2), (vImagePixelCount)w, uv_stride };
+    vImage_Buffer uvout = { uv_dst, (vImagePixelCount)(h / 2), (vImagePixelCount)w, (size_t)w };
+    if (vImageTableLookUp_Planar8(&uvin, &uvout, uv_lut, kvImageNoFlags) != kvImageNoError) {
+        annibale_nv12_apply_lut_scalar(uv_src, uv_stride, uv_dst, (size_t)w, (size_t)w, (size_t)(h / 2), uv_lut);
+    }
+    return true;
 }
 
 OSStatus encode(CFTypeRef object, void *token, CVPixelBufferRef image, CMTime pts, CMTime duration,
@@ -422,7 +529,7 @@ OSStatus encode(CFTypeRef object, void *token, CVPixelBufferRef image, CMTime pt
              pf != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||
             CVPixelBufferGetWidth(image) != (size_t)w || CVPixelBufferGetHeight(image) != (size_t)h ||
             CVPixelBufferGetPlaneCount(image) != 2) return kVTParameterErr;
-        bool force = properties && CFDictionaryGetValue(properties, kVTEncodeFrameOptionKey_ForceKeyFrame) == kCFBooleanTrue;
+        bool force = wants_idr_frame(properties);
 #ifdef ANNIBALE_OPENH264
         bool ready = e->codec;
 #else
@@ -436,22 +543,35 @@ OSStatus encode(CFTypeRef object, void *token, CVPixelBufferRef image, CMTime pt
         if (err) return err;
         CMSampleBufferRef buffer = nullptr;
 #ifdef ANNIBALE_OPENH264
-        SSourcePicture src = {};
-        src.iColorFormat = videoFormatI420;
-        src.iPicWidth = w;
-        src.iPicHeight = h;
-        src.iStride[0] = (int)CVPixelBufferGetBytesPerRowOfPlane(image, 0);
-        src.iStride[1] = src.iStride[2] = w / 2;
-        src.pData[0] = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(image, 0);
-        src.pData[1] = e->uv;
-        src.pData[2] = e->uv + w * h / 4;
-        const auto *uv = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(image, 1);
+        const uint8_t *y_src = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(image, 0);
+        const uint8_t *uv = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(image, 1);
+        size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
         size_t stride = CVPixelBufferGetBytesPerRowOfPlane(image, 1);
-        if (!src.pData[0] || !uv || stride < (size_t)w || src.iStride[0] < w ||
+        if (!y_src || !uv || stride < (size_t)w || y_stride < (size_t)w ||
+            CVPixelBufferGetHeightOfPlane(image, 0) < (size_t)h ||
             CVPixelBufferGetHeightOfPlane(image, 1) < (size_t)h / 2) {
             CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
             return kVTParameterErr;
         }
+        if (e->is_ftvc && pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+            if (!convert_full_nv12_to_video(e, y_src, y_stride, uv, stride, w, h)) {
+                CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+                return kVTAllocationFailedErr;
+            }
+            y_src = e->nv12_video;
+            uv = e->nv12_video + (size_t)w * (size_t)h;
+            y_stride = (size_t)w;
+            stride = (size_t)w;
+        }
+        SSourcePicture src = {};
+        src.iColorFormat = videoFormatI420;
+        src.iPicWidth = w;
+        src.iPicHeight = h;
+        src.iStride[0] = (int)y_stride;
+        src.iStride[1] = src.iStride[2] = w / 2;
+        src.pData[0] = const_cast<uint8_t *>(y_src);
+        src.pData[1] = e->uv;
+        src.pData[2] = e->uv + w * h / 4;
         for (int y = 0; y < h / 2; ++y)
             for (int x = 0; x < w / 2; ++x) {
                 src.pData[1][y * (w / 2) + x] = uv[y * stride + 2 * x];
@@ -489,9 +609,24 @@ OSStatus encode(CFTypeRef object, void *token, CVPixelBufferRef image, CMTime pt
             CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
             return kVTParameterErr;
         }
+        const void *enc_y = y_base;
+        const void *enc_uv = uv_base;
+        size_t enc_ys = y_stride;
+        size_t enc_uvs = uv_stride;
+        if (e->is_ftvc && pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+            if (!convert_full_nv12_to_video(e, (const uint8_t *)y_base, y_stride,
+                (const uint8_t *)uv_base, uv_stride, w, h)) {
+                CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+                return kVTAllocationFailedErr;
+            }
+            enc_y = e->nv12_video;
+            enc_uv = e->nv12_video + (size_t)w * (size_t)h;
+            enc_ys = (size_t)w;
+            enc_uvs = (size_t)w;
+        }
         iris_encode_frame frame = {e->sid, force ? IRIS_ENCODE_FORCE_IDR : 0u,
-            (uintptr_t)y_base, (uintptr_t)uv_base,
-            (uint32_t)y_stride, (uint32_t)uv_stride, (uintptr_t)e->output, IRIS_MAX_BITSTREAM_BYTES, 0};
+            (uintptr_t)enc_y, (uintptr_t)enc_uv,
+            (uint32_t)enc_ys, (uint32_t)enc_uvs, (uintptr_t)e->output, IRIS_MAX_BITSTREAM_BYTES, 0};
         int result = avc_sys_ioctl(e->fd, IRIS_IOC_ENCODE_FRAME, &frame);
         CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
         err = result || frame.bytes > IRIS_MAX_BITSTREAM_BYTES ? kVTVideoEncoderMalfunctionErr :
@@ -547,7 +682,12 @@ OSStatus supported(CFTypeRef, CFDictionaryRef *out)
             (id)kKeyTemporalNoiseReduction:boolean,
             (id)kKeyMinAllowedFrameQP:number,
             (id)kKeyMaxAllowedFrameQP:number,
-            (id)kKeyFigThreadPriority:number} copy];
+            (id)kKeyFigThreadPriority:number,
+            (id)kKeyNegotiationDetails:array,
+            (id)kKeyPixelTransferProperties:array,
+            (id)kKeyColorPrimaries:array,
+            (id)kKeyTransferFunction:array,
+            (id)kKeyYCbCrMatrix:array} copy];
         return noErr;
     }
 }
@@ -598,6 +738,8 @@ OSStatus get(CFTypeRef object, CFStringRef key, CFAllocatorRef, CFTypeRef *out)
     else if (CFEqual(key, kKeyMinAllowedFrameQP)) *out = CFRetain(@(e->min_frame_qp));
     else if (CFEqual(key, kKeyMaxAllowedFrameQP)) *out = CFRetain(@(e->max_frame_qp));
     else if (CFEqual(key, kKeyFigThreadPriority)) *out = CFRetain(@(e->fig_thread_priority));
+    else if (CFEqual(key, kKeyNegotiationDetails))
+        *out = e->negotiation_details ? CFRetain(e->negotiation_details) : nullptr;
     else return kVTPropertyNotSupportedErr;
     return noErr;
 }
@@ -643,6 +785,19 @@ OSStatus set(CFTypeRef object, CFStringRef key, CFTypeRef value)
         CFStringRef next = (CFStringRef)CFRetain(value);
         if (e->entropy_mode) CFRelease(e->entropy_mode);
         e->entropy_mode = next;
+        return noErr;
+    }
+    if (CFEqual(key, kKeyNegotiationDetails)) {
+        if (value && CFGetTypeID(value) != CFStringGetTypeID()) return kVTParameterErr;
+        CFStringRef next = value ? (CFStringRef)CFRetain(value) : nullptr;
+        if (e->negotiation_details) CFRelease(e->negotiation_details);
+        e->negotiation_details = next;
+        e->append_feature_flags = next != nullptr && CFStringGetLength(next) > 0 &&
+            !CFEqual(next, CFSTR("FLS"));
+        return noErr;
+    }
+    if (CFEqual(key, kKeyPixelTransferProperties) || CFEqual(key, kKeyColorPrimaries) ||
+        CFEqual(key, kKeyTransferFunction) || CFEqual(key, kKeyYCbCrMatrix)) {
         return noErr;
     }
     if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
@@ -780,15 +935,18 @@ const Table table = {0, &base, &methods};
 
 OSStatus create(CMVideoCodecType type, CFAllocatorRef allocator, CFTypeRef *out)
 {
-    if (type != kCMVideoCodecType_H264) return kVTCouldNotFindVideoEncoderErr;
+    if (type != kCMVideoCodecType_H264 && type != kCodecFTVC) return kVTCouldNotFindVideoEncoderErr;
     OSStatus err = CMDerivedObjectCreate(allocator, &table, VTVideoEncoderGetClassID(), out);
     if (!err) {
         Encoder *e = storage(*out);
 #ifndef ANNIBALE_OPENH264
         e->fd = -1;
 #endif
+        e->nv12_video = nullptr;
+        e->nv12_video_cap = 0;
         e->profile_level = (CFStringRef)CFRetain(ANNIBALE_AVC_PROFILE_LEVEL);
         e->entropy_mode = (CFStringRef)CFRetain(ANNIBALE_AVC_ENTROPY_MODE);
+        e->negotiation_details = nullptr;
         e->data_rate_limits = nullptr;
         e->interval_duration = 0.0;
         e->fps_target_for_avg_bitrate = 0.0;
@@ -803,6 +961,8 @@ OSStatus create(CMVideoCodecType type, CFAllocatorRef allocator, CFTypeRef *out)
         e->min_frame_qp = 0;
         e->max_frame_qp = 0;
         e->fig_thread_priority = 0;
+        e->is_ftvc = (type == kCodecFTVC);
+        e->append_feature_flags = false;
         e->realtime = false;
         e->prioritize_speed = false;
         e->max_power_efficiency = false;
@@ -815,6 +975,24 @@ OSStatus create(CMVideoCodecType type, CFAllocatorRef allocator, CFTypeRef *out)
     }
     return err;
 }
+}
+
+extern "C" OSStatus annibale_register_ftvc(void)
+{
+    @autoreleasepool {
+#ifdef ANNIBALE_OPENH264
+        NSDictionary *info = @{@"CMClassImplementationID":@"org.hackios.ftvc.openh264",
+            (id)kVTVideoEncoder_EncoderNameKey:@"OpenH264 FTVC", (id)kVTVideoEncoder_Rating:@1000000,
+            (id)kVTVideoEncoder_IsHardwareAccelerated:@NO, (id)kVTVideoEncoder_AllowSandboxedEncode:@YES,
+            (id)kVTVideoEncoderInfo_SupportedProfileArray:@[@(66)]};
+#else
+        NSDictionary *info = @{@"CMClassImplementationID":@"org.hackios.ftvc.iris",
+            (id)kVTVideoEncoder_EncoderNameKey:@"Qualcomm Iris FTVC", (id)kVTVideoEncoder_Rating:@1000000,
+            (id)kVTVideoEncoder_IsHardwareAccelerated:@YES, (id)kVTVideoEncoder_AllowSandboxedEncode:@YES,
+            (id)kVTVideoEncoderInfo_SupportedProfileArray:@[@(66), @(77), @(100)]};
+#endif
+        return VTRegisterVideoEncoderWithInfo(kCodecFTVC, (CFDictionaryRef)info, create);
+    }
 }
 
 extern "C" OSStatus annibale_register_avc(bool mirroring)

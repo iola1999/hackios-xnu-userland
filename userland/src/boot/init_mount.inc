@@ -694,6 +694,8 @@ flash_root(const char *dev)
 		  "our Metal driver bundle in /System/Library/Extensions" },
 		{ "/lib/libBKDM1.dylib", "/flash/usr/lib/libBKDM1.dylib",
 		  "our Touch ID BKDM plugin at /usr/lib/libBKDM1.dylib" },
+		{ "/lib/VideoEncoders", "/flash/System/Library/VideoEncoders",
+		  "our native VideoToolbox encoder plugins in /System/Library/VideoEncoders" },
 	};
 	for (unsigned i = 0; i < sizeof(bundles) / sizeof(bundles[0]); i++) {
 		if (stat(in_image(bundles[i].from), &fw_st) == 0) {

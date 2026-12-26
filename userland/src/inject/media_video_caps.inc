@@ -24,9 +24,12 @@
 #include <string.h>
 
 #ifndef ANNIBALE_MEDIA_VIDEO_CAPS_HOST_TEST
+#include <CoreMedia/CoreMedia.h>
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
+#include "../services/camera_pool_policy.h"
 
 static bool
 annibale_vt_has_hw_hevc_encoder(void)
@@ -151,6 +154,62 @@ source_backing_init(id self, SEL cmd, uint32_t media_type, id attributes, id cac
 		CFRelease(owned_copy);
 	}
 	return result;
+}
+
+/*
+ * Viewfinder late-frame skip strictly at BWImageQueueSinkNode (downstream of recording
+ * fan-out): when preview presentation lags > 100 ms behind host time, drops closely-spaced
+ * stale preview frames while preserving periodic catch-up updates and leaving recorded
+ * video frames untouched.
+ */
+#define ANNIBALE_PREVIEW_SINKS_MAX 8u
+struct annibale_preview_sink_slot {
+	uintptr_t sink_key;
+	struct annibale_preview_skip_state state;
+};
+static struct annibale_preview_sink_slot g_preview_sinks[ANNIBALE_PREVIEW_SINKS_MAX];
+static unsigned g_preview_sink_next;
+static pthread_mutex_t g_preview_sink_lock = PTHREAD_MUTEX_INITIALIZER;
+static IMP original_preview_sink_render;
+
+static bool
+annibale_preview_sink_should_skip(uintptr_t sink_key, CMSampleBufferRef sample)
+{
+	if (sample == NULL || CMSampleBufferGetImageBuffer(sample) == NULL) {
+		return false;
+	}
+	CMTime now_t = CMClockGetTime(CMClockGetHostTimeClock());
+	CMTime pts_t = CMSampleBufferGetPresentationTimeStamp(sample);
+	if (!CMTIME_IS_NUMERIC(now_t) || !CMTIME_IS_NUMERIC(pts_t)) {
+		return false;
+	}
+	double now_s = CMTimeGetSeconds(now_t);
+	double pts_s = CMTimeGetSeconds(pts_t);
+	pthread_mutex_lock(&g_preview_sink_lock);
+	struct annibale_preview_sink_slot *slot = NULL;
+	for (unsigned i = 0; i < ANNIBALE_PREVIEW_SINKS_MAX; i++) {
+		if (g_preview_sinks[i].sink_key == sink_key) {
+			slot = &g_preview_sinks[i];
+			break;
+		}
+	}
+	if (slot == NULL) {
+		slot = &g_preview_sinks[g_preview_sink_next++ % ANNIBALE_PREVIEW_SINKS_MAX];
+		slot->sink_key = sink_key;
+		annibale_preview_skip_reset(&slot->state);
+	}
+	bool skip = annibale_preview_should_skip(&slot->state, now_s, pts_s);
+	pthread_mutex_unlock(&g_preview_sink_lock);
+	return skip;
+}
+
+static void
+preview_sink_render_sample(id self, SEL cmd, CMSampleBufferRef sample, id input)
+{
+	if (annibale_preview_sink_should_skip((uintptr_t)self, sample)) {
+		return;
+	}
+	((void (*)(id, SEL, CMSampleBufferRef, id))original_preview_sink_render)(self, cmd, sample, input);
 }
 #endif /* ANNIBALE_MEDIA_VIDEO_CAPS_HOST_TEST */
 
