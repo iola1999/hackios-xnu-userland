@@ -16,6 +16,7 @@
  *                                swipe and drag give them):
  *                                for measuring how far behind the finger the screen is (tools/latency.py)
  *   button NAME [MS]             press a button: home, lock, volup, voldown
+ *   chord NAME1 NAME2 [MS]       press two distinct buttons together (default 120 ms; e.g. lock volup)
  *   read                         print the samples that arrive, forever (to watch the queue)
  *   notify NAME                  post a Darwin notification (com.annibale.unlock: see inject_sb26.c)
  *   clock                        how long short sleeps really take (a check of the kernel's timers)
@@ -56,8 +57,31 @@ say(const char *format, ...)
  * nothing" from "the replay sent samples and the display did not draw". */
 static unsigned long long posted;
 
-/* Actions are serial and use one finger or button. close() does not release it. */
-static struct annibale_touch pending_release;
+/* Actions use one finger or up to two chorded buttons. close() does not release them. */
+static struct annibale_touch pending_releases[2];
+static unsigned pending_release_count;
+
+static void
+pending_add(const struct annibale_touch *release)
+{
+	if (pending_release_count < 2) {
+		pending_releases[pending_release_count++] = *release;
+	}
+}
+
+static void
+pending_remove(uint32_t release_type, uint32_t finger)
+{
+	for (unsigned i = 0; i < pending_release_count; i++) {
+		if (pending_releases[i].type == release_type && pending_releases[i].finger == finger) {
+			for (unsigned j = i + 1; j < pending_release_count; j++) {
+				pending_releases[j - 1] = pending_releases[j];
+			}
+			pending_release_count--;
+			return;
+		}
+	}
+}
 
 static ssize_t
 write_record(const struct annibale_touch *record)
@@ -79,13 +103,15 @@ send_record(const struct annibale_touch *record)
 	if (count == (ssize_t)sizeof(*record)) {
 		posted++;
 		if (record->type == ANNIBALE_TOUCH_DOWN || record->type == ANNIBALE_BUTTON_DOWN) {
-			pending_release = *record;
-			pending_release.type = record->type == ANNIBALE_TOUCH_DOWN ? ANNIBALE_TOUCH_UP : ANNIBALE_BUTTON_UP;
-		} else if (record->type == ANNIBALE_TOUCH_MOVE && pending_release.type == ANNIBALE_TOUCH_UP) {
-			pending_release.x = record->x;
-			pending_release.y = record->y;
+			struct annibale_touch rel = *record;
+			rel.type = record->type == ANNIBALE_TOUCH_DOWN ? ANNIBALE_TOUCH_UP : ANNIBALE_BUTTON_UP;
+			pending_add(&rel);
+		} else if (record->type == ANNIBALE_TOUCH_MOVE && pending_release_count > 0 &&
+		    pending_releases[0].type == ANNIBALE_TOUCH_UP) {
+			pending_releases[0].x = record->x;
+			pending_releases[0].y = record->y;
 		} else if (record->type == ANNIBALE_TOUCH_UP || record->type == ANNIBALE_BUTTON_UP) {
-			pending_release.type = 0;
+			pending_remove(record->type, record->finger);
 		}
 		return;
 	}
@@ -93,19 +119,30 @@ send_record(const struct annibale_touch *record)
 
 	say("anntouch: post failed at event %llu type %u wrote %zd/%zu errno %d (%s)\n",
 	    posted, record->type, count, sizeof(*record), error, strerror(error));
-	if (pending_release.type != 0) {
-		/* Release only our accepted press, at its last accepted position; stop the replay. */
-		count = write_record(&pending_release);
-		if (count == (ssize_t)sizeof(pending_release)) {
+	while (pending_release_count > 0) {
+		struct annibale_touch rel = pending_releases[--pending_release_count];
+		/* Release only our accepted presses in LIFO order, at their last accepted positions. */
+		count = write_record(&rel);
+		if (count == (ssize_t)sizeof(rel)) {
 			posted++;
-			say("anntouch: release queued type %u finger %u\n", pending_release.type, pending_release.finger);
+			say("anntouch: release queued type %u finger %u\n", rel.type, rel.finger);
 		} else {
 			error = count < 0 ? errno : EIO;
 			say("anntouch: release failed type %u finger %u wrote %zd/%zu errno %d (%s); input may remain pressed\n",
-			    pending_release.type, pending_release.finger, count, sizeof(pending_release), error, strerror(error));
+			    rel.type, rel.finger, count, sizeof(rel), error, strerror(error));
 		}
 	}
 	exit(1);
+}
+
+static uint32_t
+parse_button_name(const char *name)
+{
+	if (strcmp(name, "home") == 0) return ANNIBALE_BUTTON_HOME;
+	if (strcmp(name, "lock") == 0) return ANNIBALE_BUTTON_LOCK;
+	if (strcmp(name, "volup") == 0) return ANNIBALE_BUTTON_VOLUME_UP;
+	if (strcmp(name, "voldown") == 0) return ANNIBALE_BUTTON_VOLUME_DOWN;
+	return 0;
 }
 
 static void
@@ -125,6 +162,21 @@ button(uint32_t which, int ms)
 	usleep((useconds_t)ms * 1000);
 	t.type = ANNIBALE_BUTTON_UP;
 	send_record(&t);
+}
+
+static void
+button_chord(uint32_t first, uint32_t second, int ms)
+{
+	struct annibale_touch a = { .type = ANNIBALE_BUTTON_DOWN, .finger = first };
+	struct annibale_touch b = { .type = ANNIBALE_BUTTON_DOWN, .finger = second };
+
+	send_record(&a);
+	send_record(&b);
+	usleep((useconds_t)ms * 1000);
+	b.type = ANNIBALE_BUTTON_UP;
+	a.type = ANNIBALE_BUTTON_UP;
+	send_record(&b);
+	send_record(&a);
 }
 
 #define SAMPLE_MS       8               /* a sample every so many milliseconds: what the touch screen gives */
@@ -267,10 +319,7 @@ main(int argc, char **argv)
 			post(ANNIBALE_TOUCH_UP, x, y);
 			i += 3;
 		} else if (strcmp(step, "button") == 0 && left >= 1) {
-			const char *name = argv[i + 1];
-			uint32_t which = strcmp(name, "home") == 0 ? ANNIBALE_BUTTON_HOME : strcmp(name, "lock") == 0 ?
-			    ANNIBALE_BUTTON_LOCK : strcmp(name, "volup") == 0 ? ANNIBALE_BUTTON_VOLUME_UP :
-			    strcmp(name, "voldown") == 0 ? ANNIBALE_BUTTON_VOLUME_DOWN : 0;
+			uint32_t which = parse_button_name(argv[i + 1]);
 			int ms = left >= 2 && argv[i + 2][0] >= '0' && argv[i + 2][0] <= '9' ? atoi(argv[i + 2]) : 0;
 
 			if (which == 0) {
@@ -279,6 +328,17 @@ main(int argc, char **argv)
 			}
 			button(which, ms ? ms : 80);
 			i += ms ? 2 : 1;
+		} else if (strcmp(step, "chord") == 0 && left >= 2) {
+			uint32_t first = parse_button_name(argv[i + 1]);
+			uint32_t second = parse_button_name(argv[i + 2]);
+			int ms = left >= 3 && argv[i + 3][0] >= '0' && argv[i + 3][0] <= '9' ? atoi(argv[i + 3]) : 0;
+
+			if (first == 0 || second == 0 || first == second) {
+				fprintf(stderr, "anntouch: chord needs two distinct buttons (home, lock, volup, voldown)\n");
+				return 2;
+			}
+			button_chord(first, second, ms ? ms : 120);
+			i += ms ? 3 : 2;
 		} else if (strcmp(step, "swipe") == 0 && left >= 4) {
 			int ms = left >= 5 && argv[i + 5][0] >= '0' && argv[i + 5][0] <= '9' ? atoi(argv[i + 5]) : 0;
 

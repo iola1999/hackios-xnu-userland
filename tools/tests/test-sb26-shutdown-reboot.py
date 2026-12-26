@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify inject_sb26.c forwards FrontBoard reboot requests while halting on poweroff."""
+"""Verify inject_sb26.c leaves native iOS shutdown/reboot methods unhooked (P20 / GH #40-8)."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -10,178 +10,139 @@ SB26 = ROOT / "userland/src/inject/inject_sb26.c"
 
 def main():
     src = SB26.read_text()
-    assert len(src.splitlines()) < 1200, f"inject_sb26.c has {len(src.splitlines())} lines (must be < 1200)"
-    start = src.index("static IMP sb26_orig_fb_shutdown_opts_origin;")
-    end = src.index("static void\ndiscovery_image_callback(", start)
-    prod = src[start:end]
+    lines = src.splitlines()
+    assert len(lines) < 1200, f"inject_sb26.c has {len(lines)} lines (must be < 1200)"
 
+    # Static contract: inject_sb26.c must not bypass launchd / vfs_unmountall() via kern.annibale.halt
+    # or swizzle SpringBoard/FrontBoard shutdown methods.
+    forbidden = (
+        "kern.annibale.halt",
+        "sb26_trigger_poweroff",
+        "install_powerdown_hooks",
+        "powerDownViewRequestPowerDown:",
+        "powerDownViewControllerRequestsPowerDown:",
+        "shutdownForReason:",
+        "shutdownWithContext:",
+        "shutdownWithOptions:origin:",
+    )
+    for token in forbidden:
+        assert token not in src, f"inject_sb26.c must not contain legacy powerdown bypass token: {token}"
+
+    # Compile and execute install_sb26() under ASan+UBSan to prove native shutdown/reboot IMPs
+    # across SBPowerDownViewController, SBMainWorkspace, SBRestartManager, and FBSystemService
+    # remain untouched.
+    start = src.index("__attribute__((constructor)) static void\ninstall_sb26(void)")
+    ctor = src[start:]
     harness = r'''
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
 #include <assert.h>
-#include <stdbool.h>
-#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-typedef bool BOOL;
-#define YES true
-#define NO false
-#define nil NULL
+@interface SBPowerDownViewController : NSObject
+- (void)powerDownViewRequestPowerDown:(id)arg;
+@end
+@implementation SBPowerDownViewController
+- (void)powerDownViewRequestPowerDown:(id)arg { (void)arg; }
+@end
 
-typedef const char *SEL;
-typedef void (*IMP)(void);
+@interface SBMainWorkspace : NSObject
+- (void)powerDownViewControllerRequestsPowerDown:(id)arg;
+@end
+@implementation SBMainWorkspace
+- (void)powerDownViewControllerRequestsPowerDown:(id)arg { (void)arg; }
+@end
 
-struct fake_class {
-    const char *name;
-    bool has_is_reboot;
-    bool has_reboot_type;
-};
-typedef struct fake_class *Class;
+@interface SBRestartManager : NSObject
+- (void)shutdownForReason:(id)arg;
+- (void)shutdownWithContext:(id)arg;
+@end
+@implementation SBRestartManager
+- (void)shutdownForReason:(id)arg { (void)arg; }
+- (void)shutdownWithContext:(id)arg { (void)arg; }
+@end
 
-struct fake_obj {
-    Class isa;
-    bool is_reboot;
-    long reboot_type;
-};
-typedef struct fake_obj *id;
+@interface FBSystemService : NSObject
+- (void)shutdownWithOptions:(unsigned long)bits;
+- (void)shutdownWithOptions:(id)opts origin:(id)origin;
+@end
+@implementation FBSystemService
+- (void)shutdownWithOptions:(unsigned long)bits { (void)bits; }
+- (void)shutdownWithOptions:(id)opts origin:(id)origin { (void)opts; (void)origin; }
+@end
 
-struct fake_method {
-    const char *cls;
-    const char *sel;
-    IMP imp;
-};
-typedef struct fake_method *Method;
-
-static unsigned sync_calls, halt_calls, orig_origin_calls;
-static int last_halt_value;
-static id last_orig_opts, last_orig_origin;
-
-static void orig_shutdown_bitmask(id self, SEL _cmd, unsigned long bits) {
-    (void)self; (void)_cmd; (void)bits;
+static const char *test_getprogname(void) { return "SpringBoard"; }
+#define getprogname test_getprogname
+static void sb26_log_self_uuid(const char *p) { (void)p; }
+static void sb26_ensure_chinese_preferences(void) {}
+static void sb26_ensure_watchdog_preferences(void) {}
+static void sb26_clear_wifi_join_failures(void) {}
+static void sb26_sync_initial_brightness(int v) { (void)v; }
+static void sb26_install_localization_hooks(void) {}
+static void install_airdrop_hooks(Class c) { (void)c; }
+static void install_calendar_icon_hooks(Class c) { (void)c; }
+static void discovery_image_callback(const struct mach_header *h, intptr_t s) { (void)h; (void)s; }
+static int is_build_23g90(void) { return 1; }
+static void _dyld_register_func_for_add_image(void (*cb)(const struct mach_header *, intptr_t)) { cb(NULL, 0); }
+static const void *_dyld_get_shared_cache_range(size_t *sz) { *sz = 0x10000; return (void *)0x180000000UL; }
+static Method checked_method(const char *c, const char *s, const char *e, uintptr_t a, const unsigned char b[16]) {
+    (void)c; (void)s; (void)e; (void)a; (void)b; return NULL;
 }
-static void orig_shutdown_opts_origin(id self, SEL _cmd, id opts, id origin) {
-    (void)self; (void)_cmd;
-    orig_origin_calls++;
-    last_orig_opts = opts;
-    last_orig_origin = origin;
+static void setup_activation_state(id s, SEL c) { (void)s; (void)c; }
+static uintptr_t code_address(IMP p) { return (uintptr_t)p; }
+static void install_unlock(void) {}
+static void sb26_install_layer_dump(void) {}
+static void sb26_install_rate(uintptr_t s) { (void)s; }
+static void sb26_install_fod_hud(void) {}
+static void sb26_observe_notification(const char *n, void (^b)(id)) { (void)n; (void)b; }
+static void sb26_refresh_fod_target(void) {}
+static void stub_CFPreferencesSetValue(CFStringRef k, CFPropertyListRef v, CFStringRef app, CFStringRef u, CFStringRef h) {
+    (void)k; (void)v; (void)app; (void)u; (void)h;
 }
-static void dummy_orig(void) {}
-
-static struct fake_class cls_powerdown = { "SBPowerDownViewController", false, false };
-static struct fake_class cls_workspace = { "SBMainWorkspace", false, false };
-static struct fake_class cls_restart = { "SBRestartManager", false, false };
-static struct fake_class cls_fbs = { "FBSystemService", false, false };
-
-static struct fake_method methods[] = {
-    { "SBPowerDownViewController", "powerDownViewRequestPowerDown:", dummy_orig },
-    { "SBMainWorkspace", "powerDownViewControllerRequestsPowerDown:", dummy_orig },
-    { "SBRestartManager", "shutdownForReason:", dummy_orig },
-    { "SBRestartManager", "shutdownWithContext:", dummy_orig },
-    { "FBSystemService", "shutdownWithOptions:", (IMP)orig_shutdown_bitmask },
-    { "FBSystemService", "shutdownWithOptions:origin:", (IMP)orig_shutdown_opts_origin },
-};
-
-static Class objc_getClass(const char *name) {
-    if (!strcmp(name, "SBPowerDownViewController")) return &cls_powerdown;
-    if (!strcmp(name, "SBMainWorkspace")) return &cls_workspace;
-    if (!strcmp(name, "SBRestartManager")) return &cls_restart;
-    if (!strcmp(name, "FBSystemService")) return &cls_fbs;
-    return NULL;
+static Boolean stub_CFPreferencesSynchronize(CFStringRef app, CFStringRef u, CFStringRef h) {
+    (void)app; (void)u; (void)h; return true;
 }
-static Class object_getClass(id obj) { return obj ? obj->isa : NULL; }
-static SEL sel_registerName(const char *name) { return name; }
-static const char *sel_getName(SEL sel) { return sel; }
-static bool class_respondsToSelector(Class cls, SEL sel) {
-    if (!cls || !sel) return false;
-    if (!strcmp(sel, "isReboot")) return cls->has_is_reboot;
-    if (!strcmp(sel, "rebootType")) return cls->has_reboot_type;
-    return false;
-}
-static Method class_getInstanceMethod(Class cls, SEL sel) {
-    for (unsigned i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
-        if (!strcmp(methods[i].cls, cls->name) && !strcmp(methods[i].sel, sel)) return &methods[i];
-    }
-    return NULL;
-}
-static IMP method_setImplementation(Method m, IMP imp) {
-    IMP prev = m->imp;
-    m->imp = imp;
-    return prev;
-}
-
-static BOOL fake_msg_bool(id obj, SEL sel) {
-    assert(!strcmp(sel, "isReboot"));
-    return obj->is_reboot;
-}
-static long fake_msg_long(id obj, SEL sel) {
-    assert(!strcmp(sel, "rebootType"));
-    return obj->reboot_type;
-}
-static uintptr_t fake_objc_msgSend(id obj, SEL sel) {
-    if (!strcmp(sel, "isReboot")) return (uintptr_t)fake_msg_bool(obj, sel);
-    if (!strcmp(sel, "rebootType")) return (uintptr_t)fake_msg_long(obj, sel);
-    assert(0);
-    return 0;
-}
-#define objc_msgSend fake_objc_msgSend
-
-static void sync(void) { sync_calls++; }
-static int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
-    (void)oldp; (void)oldlenp;
-    assert(!strcmp(name, "kern.annibale.halt") && newp && newlen == sizeof(int));
-    halt_calls++;
-    last_halt_value = *(const int *)newp;
-    return 0;
-}
-''' + prod + r'''
+#define CFPreferencesSetValue stub_CFPreferencesSetValue
+#define CFPreferencesSynchronize stub_CFPreferencesSynchronize
+''' + ctor.replace("__attribute__((constructor)) ", "", 1) + r'''
 int main(void) {
-    install_powerdown_hooks();
-    /* Bitmask overload shutdownWithOptions: MUST remain untouched (takes NSUInteger, not id). */
-    assert(methods[4].imp == (IMP)orig_shutdown_bitmask);
-    assert(sb26_orig_fb_shutdown_opts_origin == (IMP)orig_shutdown_opts_origin);
-
-    struct fake_class cls_opts_both = { "FBSShutdownOptions", true, true };
-    struct fake_class cls_opts_type_only = { "FBSShutdownOptionsTypeOnly", false, true };
-    struct fake_obj svc = { &cls_fbs, false, 0 };
-    struct fake_obj origin = { &cls_fbs, false, 0 };
-
-    /* 1. devicedataresetd reboot (isReboot=YES, rebootType=1) -> forward to original IMP */
-    struct fake_obj reboot_opts = { &cls_opts_both, true, 1 };
-    ((void (*)(id, SEL, id, id))methods[5].imp)(&svc, "shutdownWithOptions:origin:", &reboot_opts, &origin);
-    assert(orig_origin_calls == 1 && last_orig_opts == &reboot_opts && last_orig_origin == &origin);
-    assert(halt_calls == 0 && sync_calls == 0);
-
-    /* 2. fallback rebootType != 0 when isReboot absent -> forward to original IMP */
-    struct fake_obj type_only_reboot = { &cls_opts_type_only, false, 2 };
-    ((void (*)(id, SEL, id, id))methods[5].imp)(&svc, "shutdownWithOptions:origin:", &type_only_reboot, &origin);
-    assert(orig_origin_calls == 2 && last_orig_opts == &type_only_reboot && halt_calls == 0);
-
-    /* 3. FBSystemService poweroff (isReboot=NO, rebootType=0) -> kern.annibale.halt=1 */
-    struct fake_obj poweroff_opts = { &cls_opts_both, false, 0 };
-    ((void (*)(id, SEL, id, id))methods[5].imp)(&svc, "shutdownWithOptions:origin:", &poweroff_opts, &origin);
-    assert(orig_origin_calls == 2 && sync_calls == 1 && halt_calls == 1 && last_halt_value == 1);
-
-    /* 4. nil options -> poweroff */
-    ((void (*)(id, SEL, id, id))methods[5].imp)(&svc, "shutdownWithOptions:origin:", nil, &origin);
-    assert(orig_origin_calls == 2 && sync_calls == 2 && halt_calls == 2 && last_halt_value == 1);
-
-    /* 5. SBPowerDownViewController -> poweroff */
-    ((void (*)(id, SEL, id, id))methods[0].imp)(&svc, "powerDownViewRequestPowerDown:", &reboot_opts, nil);
-    assert(sync_calls == 3 && halt_calls == 3 && last_halt_value == 1);
+    @autoreleasepool {
+        struct { Class cls; SEL sel; IMP orig; } checks[] = {
+            { SBPowerDownViewController.class, @selector(powerDownViewRequestPowerDown:), NULL },
+            { SBMainWorkspace.class, @selector(powerDownViewControllerRequestsPowerDown:), NULL },
+            { SBRestartManager.class, @selector(shutdownForReason:), NULL },
+            { SBRestartManager.class, @selector(shutdownWithContext:), NULL },
+            { FBSystemService.class, @selector(shutdownWithOptions:), NULL },
+            { FBSystemService.class, @selector(shutdownWithOptions:origin:), NULL },
+        };
+        for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
+            Method m = class_getInstanceMethod(checks[i].cls, checks[i].sel);
+            assert(m != NULL);
+            checks[i].orig = method_getImplementation(m);
+        }
+        install_sb26();
+        for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
+            Method m = class_getInstanceMethod(checks[i].cls, checks[i].sel);
+            assert(method_getImplementation(m) == checks[i].orig);
+        }
+    }
     return 0;
 }
 '''
-    with tempfile.TemporaryDirectory(prefix="sb26-reboot-") as d:
-        c_path = Path(d) / "test.c"
+    with tempfile.TemporaryDirectory(prefix="sb26-shutdown-native-") as d:
+        m_path = Path(d) / "test.m"
         bin_path = Path(d) / "test"
-        c_path.write_text(harness)
+        m_path.write_text(harness)
         subprocess.run(
-            ["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-cast-function-type-mismatch",
-             "-fsanitize=address,undefined", "-fno-sanitize=function", str(c_path), "-o", str(bin_path)],
+            ["xcrun", "--sdk", "macosx", "clang", "-fobjc-arc", "-O1", "-Wall", "-Wextra", "-Werror",
+             "-Wno-unused-function", "-fsanitize=address,undefined", "-framework", "Foundation",
+             str(m_path), "-o", str(bin_path)],
             check=True,
         )
         subprocess.run([str(bin_path)], check=True)
-    print("sb26 shutdown/reboot: 5 cases passed (ASan+UBSan)")
+    print("sb26 native shutdown/reboot: 6 native methods unhooked + source clean (ASan+UBSan)")
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ PREFIX = r'''
 static const char *program = "SpringBoard";
 static int matches_build = 1, callbacks, uuid_calls, prefs_calls, wifi_calls;
 static int brightness_calls, loc_calls, unlock_calls, layer_calls;
-static int rate_calls, power_calls, delete_calls, unregister_calls, sync_calls;
+static int rate_calls, delete_calls, unregister_calls, sync_calls;
 static int native_calls, request_calls, completion_calls;
 static BOOL allow_delete, bundle_present = YES, data_present = YES;
 static NSUInteger captured_options;
@@ -122,6 +122,7 @@ static const char *test_getprogname(void) { return program; }
 #define getprogname test_getprogname
 static void sb26_log_self_uuid(const char *p) { (void)p; uuid_calls++; }
 static void sb26_ensure_chinese_preferences(void) { prefs_calls++; }
+static void sb26_ensure_watchdog_preferences(void) {}
 static void sb26_clear_wifi_join_failures(void) { wifi_calls++; }
 static void sb26_sync_initial_brightness(int value) { (void)value; brightness_calls++; }
 static void sb26_install_localization_hooks(void) { loc_calls++; }
@@ -144,7 +145,6 @@ static uintptr_t code_address(IMP p) { return (uintptr_t)p; }
 static void install_unlock(void) { unlock_calls++; }
 static void sb26_install_layer_dump(void) { layer_calls++; }
 static void sb26_install_rate(uintptr_t slide) { (void)slide; rate_calls++; }
-static void install_powerdown_hooks(void) { power_calls++; }
 static void install_airdrop_hooks(Class c) { (void)c; }
 static void install_calendar_icon_hooks(Class c) { (void)c; }
 static int fod_hud_calls, observe_calls, refresh_calls, cfpref_calls;
@@ -183,10 +183,10 @@ int main(int argc, char **argv) {
             assert(uuid_calls == 1 && prefs_calls == 1 && wifi_calls == 1);
             assert(brightness_calls == 1 && callbacks == 1 && loc_calls == 3);
             assert(unlock_calls == 1 && layer_calls == 1);
-            assert(rate_calls == 1 && power_calls == 1);
+            assert(rate_calls == 1);
         } else if (!strcmp(scenario, "preferences")) {
             assert(uuid_calls == 1 && callbacks == 1 && loc_calls == 2);
-            assert(brightness_calls == 0 && power_calls == 0);
+            assert(brightness_calls == 0);
         } else if (!strcmp(scenario, "lsd") || !strcmp(scenario, "wifid")) {
             assert(uuid_calls == 1 && prefs_calls == 0 && loc_calls == 1);
             assert(callbacks == 0 && brightness_calls == 0 && layer_calls == 0);
@@ -194,7 +194,7 @@ int main(int argc, char **argv) {
             assert(uuid_calls == 0 && prefs_calls == 0 && callbacks == 0);
         } else if (!strcmp(scenario, "build-mismatch")) {
             assert(uuid_calls == 1 && brightness_calls == 1 && loc_calls == 1);
-            assert(callbacks == 0 && unlock_calls == 0 && power_calls == 0);
+            assert(callbacks == 0 && unlock_calls == 0);
         } else if (!strcmp(scenario, "methods")) {
             assert(springboard && image_callback);
             image_callback(NULL, 0);

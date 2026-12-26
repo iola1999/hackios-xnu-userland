@@ -829,85 +829,6 @@ __attribute__((used, section("__DATA,__interpose"))) static const struct {
 #include "inject_sb26_airdrop.inc"
 #include "inject_sb26_loc.inc"
 
-static IMP sb26_orig_fb_shutdown_opts_origin;
-
-static void
-sb26_trigger_poweroff(id self, SEL _cmd, id arg1, id arg2)
-{
-    (void)self;
-    (void)_cmd;
-    (void)arg1;
-    (void)arg2;
-    int one = 1;
-    fprintf(stderr, "sb26: poweroff requested via %s, syncing and halting\n",
-        _cmd ? sel_getName(_cmd) : "unknown");
-    sync();
-    sysctlbyname("kern.annibale.halt", NULL, NULL, &one, sizeof(one));
-}
-
-static int
-sb26_shutdown_options_is_reboot(id options)
-{
-    if (!options) return 0;
-    Class cls = object_getClass(options);
-    if (!cls) return 0;
-    SEL sel_is_reboot = sel_registerName("isReboot");
-    if (class_respondsToSelector(cls, sel_is_reboot)) {
-        return ((BOOL (*)(id, SEL))objc_msgSend)(options, sel_is_reboot) ? 1 : 0;
-    }
-    SEL sel_reboot_type = sel_registerName("rebootType");
-    if (class_respondsToSelector(cls, sel_reboot_type)) {
-        return ((long (*)(id, SEL))objc_msgSend)(options, sel_reboot_type) != 0 ? 1 : 0;
-    }
-    return 0;
-}
-
-/*
- * -[FBSystemService shutdownWithOptions:] takes an NSUInteger bitmask and funnels into
- * -[FBSystemService shutdownWithOptions:origin:] with an FBSShutdownOptions object (as do
- * shutdownUsingOptions: and XPC clients such as devicedataresetd). Hook only the origin: funnel
- * so options is always an FBSShutdownOptions *, forwarding reboot requests to FrontBoard.
- */
-static void
-sb26_fb_shutdown_with_options_origin(id self, SEL _cmd, id options, id origin)
-{
-    if (sb26_shutdown_options_is_reboot(options) && sb26_orig_fb_shutdown_opts_origin) {
-        fprintf(stderr, "sb26: reboot requested via %s, forwarding to original FrontBoard handler\n",
-            _cmd ? sel_getName(_cmd) : "shutdownWithOptions:origin:");
-        ((void (*)(id, SEL, id, id))sb26_orig_fb_shutdown_opts_origin)(self, _cmd, options, origin);
-        return;
-    }
-    sb26_trigger_poweroff(self, _cmd, options, origin);
-}
-
-static void
-install_powerdown_hooks(void)
-{
-    static const struct {
-        const char *cls;
-        const char *sel;
-        IMP replacement;
-        IMP *orig_out;
-    } targets[] = {
-        { "SBPowerDownViewController", "powerDownViewRequestPowerDown:", (IMP)sb26_trigger_poweroff, NULL },
-        { "SBMainWorkspace", "powerDownViewControllerRequestsPowerDown:", (IMP)sb26_trigger_poweroff, NULL },
-        { "SBRestartManager", "shutdownForReason:", (IMP)sb26_trigger_poweroff, NULL },
-        { "SBRestartManager", "shutdownWithContext:", (IMP)sb26_trigger_poweroff, NULL },
-        { "FBSystemService", "shutdownWithOptions:origin:", (IMP)sb26_fb_shutdown_with_options_origin, &sb26_orig_fb_shutdown_opts_origin },
-    };
-    unsigned patched = 0;
-    for (unsigned i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
-        Class cls = objc_getClass(targets[i].cls);
-        if (!cls) continue;
-        Method m = class_getInstanceMethod(cls, sel_registerName(targets[i].sel));
-        if (!m) continue;
-        IMP prev = method_setImplementation(m, targets[i].replacement);
-        if (targets[i].orig_out) *targets[i].orig_out = prev;
-        patched++;
-    }
-    fprintf(stderr, "sb26: powerdown hooks installed (%u methods)\n", patched);
-}
-
 static void
 discovery_image_callback(const struct mach_header *header, intptr_t slide)
 {
@@ -1060,6 +981,5 @@ install_sb26(void)
             dispatch_async(dispatch_get_main_queue(), ^{ sb26_refresh_fod_target(); });
         });
     }
-    install_powerdown_hooks();
     sb26_install_localization_hooks();
 }

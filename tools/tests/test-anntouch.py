@@ -39,7 +39,7 @@ HARNESS = r'''
 
 static char faults[1024];
 static char *next_fault;
-static unsigned attempts, accepted, touching, pressed_button, notifications;
+static unsigned attempts, accepted, touching, button_mask, notifications;
 static uint64_t ticks;
 
 static int mock_open(const char *path, int flags, ...) {
@@ -77,8 +77,8 @@ static ssize_t mock_write(int fd, const void *data, size_t size) {
     accepted++;
     if (t->type == ANNIBALE_TOUCH_DOWN) touching = 1;
     if (t->type == ANNIBALE_TOUCH_UP) touching = 0;
-    if (t->type == ANNIBALE_BUTTON_DOWN) pressed_button = t->finger;
-    if (t->type == ANNIBALE_BUTTON_UP) pressed_button = 0;
+    if (t->type == ANNIBALE_BUTTON_DOWN) button_mask |= (1u << t->finger);
+    if (t->type == ANNIBALE_BUTTON_UP) button_mask &= ~(1u << t->finger);
     return size;
 }
 
@@ -104,7 +104,7 @@ static ssize_t mock_read(int fd, void *data, size_t size) { (void)fd; (void)data
 
 static void summary(void) {
     printf("MOCK_END attempts=%u accepted=%u touch=%u button=%u notifications=%u\n",
-           attempts, accepted, touching, pressed_button, notifications);
+           attempts, accepted, touching, button_mask, notifications);
 }
 int main(int argc, char **argv) {
     const char *setting = getenv("MOCK_WRITES");
@@ -224,6 +224,38 @@ class AnntouchTests(unittest.TestCase):
     def test_failed_button_up_releases_same_button(self):
         _, writes = self.failed("button volup 80", "ok,error,ok", [4, 5, 5], 2)
         self.assertEqual([row[2] for row in writes], [2, 2, 2])
+
+    def test_chord_presses_and_releases_two_distinct_buttons(self):
+        for steps, first, second in [
+            ("chord lock volup 120", 1, 2),
+            ("chord lock voldown 1600", 1, 3),
+            ("chord lock volup", 1, 2),
+        ]:
+            with self.subTest(steps=steps):
+                result, writes, summary = self.run_cli(steps)
+                self.assertEqual([row[1] for row in writes], [4, 4, 5, 5])
+                self.assertEqual([row[2] for row in writes], [first, second, second, first])
+                self.assertEqual(summary, (4, 4, 0, 0, 0))
+                self.assertIn("action 1 chord end 4 events", result.stdout)
+
+    def test_chord_rejects_duplicate_or_unknown_buttons(self):
+        for steps in ["chord lock lock 120", "chord lock nope 120", "chord nope volup 120"]:
+            with self.subTest(steps=steps):
+                result, writes, summary = self.run_cli(steps, expected=2)
+                self.assertEqual(writes, [])
+                self.assertEqual(summary, (0, 0, 0, 0, 0))
+                self.assertIn("two distinct buttons", result.stderr)
+
+    def test_chord_fault_cleanup_releases_only_accepted_buttons(self):
+        # Fail on 2nd button DOWN -> release 1st button only.
+        _, writes = self.failed("chord lock volup 120", "ok,error,ok", [4, 4, 5], 2)
+        self.assertEqual([row[2] for row in writes], [1, 2, 1])
+        # Fail on 1st button UP (second button) -> release both second then first in LIFO order.
+        _, writes = self.failed("chord lock volup 120", "ok,ok,error,ok,ok", [4, 4, 5, 5, 5], 4)
+        self.assertEqual([row[2] for row in writes], [1, 2, 2, 2, 1])
+        # Fail on 2nd button UP (first button) -> release only first button.
+        _, writes = self.failed("chord lock volup 120", "ok,ok,ok,error,ok", [4, 4, 5, 5, 5], 4)
+        self.assertEqual([row[2] for row in writes], [1, 2, 2, 1, 1])
 
     def test_release_failure_is_explicit_and_stops(self):
         for cleanup_fault in ["error", "zero", "short"]:
