@@ -662,6 +662,8 @@ worker(void *context)
 		bool gave_still = false;
 		struct still_job *pending_stills[OUTPUTS];
 		unsigned pending_still_count = 0;
+		struct frame_picture rendered[OUTPUTS];
+		unsigned rendered_count = 0;
 		uint64_t render_from = mach_absolute_time();
 
 		for (int i = 0; s->state == CAM_STREAM_ACTIVE && i < OUTPUTS; i++) {
@@ -691,8 +693,12 @@ worker(void *context)
 				}
 			} else {
 				deliver(s, out, &isp, f, raw, metadata,
-				    timing != NULL && strcmp(out->name, "PrimaryScaler") == 0 ? timing : NULL);
+				    timing != NULL && strcmp(out->name, "PrimaryScaler") == 0 ? timing : NULL,
+				    rendered, &rendered_count);
 			}
+		}
+		for (unsigned k = 0; k < rendered_count; k++) {
+			CVPixelBufferRelease(rendered[k].pb);
 		}
 		mark[4] = mach_absolute_time();
 		rendering += mark[4] - render_from;

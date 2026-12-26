@@ -1,7 +1,15 @@
 /* 23G90 AVC encoder. VideoToolbox owns the session and frame tokens. */
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
+#include <math.h>
+#if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
+#define AVC_PTRAUTH_FUNC(disc) __ptrauth(ptrauth_key_asia, 1, disc)
+#define AVC_PTRAUTH_DATA(disc) __ptrauth(ptrauth_key_asda, 1, disc)
+#else
+#define AVC_PTRAUTH_FUNC(disc)
+#define AVC_PTRAUTH_DATA(disc)
+#endif
 #ifdef ANNIBALE_OPENH264
 #include <wels/codec_api.h>
 #else
@@ -9,6 +17,12 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include "annibale_iris.h"
+#endif
+
+#ifndef ANNIBALE_AVC_HOST_TEST
+#define avc_sys_open open
+#define avc_sys_ioctl ioctl
+#define avc_sys_close close
 #endif
 
 extern "C" {
@@ -46,8 +60,106 @@ struct Encoder {
 #endif
     CMVideoDimensions size;
     CMVideoFormatDescriptionRef format;
+    CFStringRef profile_level;
+    double interval_duration;
     int bitrate, fps, interval;
+    bool realtime;
 };
+
+int clamp_double_to_int(double d, int lo, int hi)
+{
+    if (d <= (double)lo) return lo;
+    if (d >= (double)hi) return hi;
+    return (int)llround(d);
+}
+
+int max_keyframe_interval(void)
+{
+#ifdef ANNIBALE_OPENH264
+    return 10000;
+#else
+    return IRIS_AVC_MAX_INTERVAL;
+#endif
+}
+
+int min_bitrate(void)
+{
+#ifdef ANNIBALE_OPENH264
+    return 1;
+#else
+    return IRIS_AVC_MIN_BITRATE;
+#endif
+}
+
+NSArray *supported_profile_levels(void)
+{
+#ifdef ANNIBALE_OPENH264
+    return @[
+        (id)kVTProfileLevel_H264_Baseline_1_3,
+        (id)kVTProfileLevel_H264_Baseline_3_0,
+        (id)kVTProfileLevel_H264_Baseline_3_1,
+        (id)kVTProfileLevel_H264_Baseline_3_2,
+        (id)kVTProfileLevel_H264_Baseline_4_0,
+        (id)kVTProfileLevel_H264_Baseline_4_1,
+        (id)kVTProfileLevel_H264_Baseline_4_2,
+        (id)kVTProfileLevel_H264_Baseline_5_0,
+        (id)kVTProfileLevel_H264_Baseline_5_1,
+        (id)kVTProfileLevel_H264_Baseline_5_2,
+        (id)kVTProfileLevel_H264_Baseline_AutoLevel,
+        (id)kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
+    ];
+#else
+    return @[
+        (id)kVTProfileLevel_H264_Baseline_1_3,
+        (id)kVTProfileLevel_H264_Baseline_3_0,
+        (id)kVTProfileLevel_H264_Baseline_3_1,
+        (id)kVTProfileLevel_H264_Baseline_3_2,
+        (id)kVTProfileLevel_H264_Baseline_4_0,
+        (id)kVTProfileLevel_H264_Baseline_4_1,
+        (id)kVTProfileLevel_H264_Baseline_4_2,
+        (id)kVTProfileLevel_H264_Baseline_5_0,
+        (id)kVTProfileLevel_H264_Baseline_5_1,
+        (id)kVTProfileLevel_H264_Baseline_5_2,
+        (id)kVTProfileLevel_H264_Baseline_AutoLevel,
+        (id)kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
+        (id)kVTProfileLevel_H264_Main_3_0,
+        (id)kVTProfileLevel_H264_Main_3_1,
+        (id)kVTProfileLevel_H264_Main_3_2,
+        (id)kVTProfileLevel_H264_Main_4_0,
+        (id)kVTProfileLevel_H264_Main_4_1,
+        (id)kVTProfileLevel_H264_Main_4_2,
+        (id)kVTProfileLevel_H264_Main_5_0,
+        (id)kVTProfileLevel_H264_Main_5_1,
+        (id)kVTProfileLevel_H264_Main_5_2,
+        (id)kVTProfileLevel_H264_Main_AutoLevel,
+        (id)kVTProfileLevel_H264_Extended_5_0,
+        (id)kVTProfileLevel_H264_Extended_AutoLevel,
+        (id)kVTProfileLevel_H264_High_3_0,
+        (id)kVTProfileLevel_H264_High_3_1,
+        (id)kVTProfileLevel_H264_High_3_2,
+        (id)kVTProfileLevel_H264_High_4_0,
+        (id)kVTProfileLevel_H264_High_4_1,
+        (id)kVTProfileLevel_H264_High_4_2,
+        (id)kVTProfileLevel_H264_High_5_0,
+        (id)kVTProfileLevel_H264_High_5_1,
+        (id)kVTProfileLevel_H264_High_5_2,
+        (id)kVTProfileLevel_H264_High_AutoLevel,
+        (id)kVTProfileLevel_H264_ConstrainedHigh_AutoLevel,
+    ];
+#endif
+}
+
+bool accepted_profile_level(CFTypeRef value)
+{
+    if (!value || CFGetTypeID(value) != CFStringGetTypeID()) return false;
+    CFStringRef s = (CFStringRef)value;
+#ifdef ANNIBALE_OPENH264
+    return (CFStringHasPrefix(s, CFSTR("H264_Baseline_")) && CFStringGetLength(s) > 14) ||
+           (CFStringHasPrefix(s, CFSTR("H264_ConstrainedBaseline_")) && CFStringGetLength(s) > 25);
+#else
+    return CFStringHasPrefix(s, CFSTR("H264_")) && CFStringGetLength(s) > 5;
+#endif
+}
 
 Encoder *storage(CFTypeRef object)
 {
@@ -66,8 +178,8 @@ void stop(Encoder *e)
     e->uv = nullptr;
 #else
     if (e->fd >= 0) {
-        if (e->sid) ioctl(e->fd, IRIS_IOC_CLOSE_SESSION, &e->sid);
-        close(e->fd);
+        if (e->sid) avc_sys_ioctl(e->fd, IRIS_IOC_CLOSE_SESSION, &e->sid);
+        avc_sys_close(e->fd);
         e->fd = -1;
         e->sid = 0;
     }
@@ -88,7 +200,12 @@ OSStatus invalidate(CFTypeRef object)
 
 void finalize(CFTypeRef object)
 {
-    stop(storage(object));
+    Encoder *e = storage(object);
+    stop(e);
+    if (e->profile_level) {
+        CFRelease(e->profile_level);
+        e->profile_level = nullptr;
+    }
 }
 
 OSStatus start(CFTypeRef object, void *session, CMVideoDimensions size, CFDictionaryRef)
@@ -141,11 +258,11 @@ OSStatus prepare(Encoder *e)
 #else
 OSStatus prepare(Encoder *e)
 {
-    e->fd = open("/dev/annibale-iris", O_RDWR | O_CLOEXEC);
+    e->fd = avc_sys_open("/dev/annibale-iris", O_RDWR | O_CLOEXEC);
     if (e->fd < 0) return kVTVideoEncoderNotAvailableNowErr;
     iris_encoder_params params = {{IRIS_CODEC_H264, (uint32_t)e->size.width, (uint32_t)e->size.height, 0},
         (uint32_t)e->bitrate, (uint32_t)e->fps, (uint32_t)e->interval};
-    if (ioctl(e->fd, IRIS_IOC_OPEN_ENCODER, &params) || !params.session.session_id)
+    if (avc_sys_ioctl(e->fd, IRIS_IOC_OPEN_ENCODER, &params) || !params.session.session_id)
         return kVTVideoEncoderNotAvailableNowErr;
     e->sid = params.session.session_id;
     e->output = static_cast<uint8_t *>(malloc(IRIS_MAX_BITSTREAM_BYTES));
@@ -215,7 +332,10 @@ OSStatus encode(CFTypeRef object, void *token, CVPixelBufferRef image, CMTime pt
     @autoreleasepool {
         Encoder *e = storage(object);
         int w = e->size.width, h = e->size.height;
-        if (!e->session || !image || CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        OSType pf = image ? CVPixelBufferGetPixelFormatType(image) : 0;
+        if (!e->session || !image ||
+            (pf != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+             pf != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||
             CVPixelBufferGetWidth(image) != (size_t)w || CVPixelBufferGetHeight(image) != (size_t)h ||
             CVPixelBufferGetPlaneCount(image) != 2) return kVTParameterErr;
         bool force = properties && CFDictionaryGetValue(properties, kVTEncodeFrameOptionKey_ForceKeyFrame) == kCFBooleanTrue;
@@ -275,12 +395,20 @@ OSStatus encode(CFTypeRef object, void *token, CVPixelBufferRef image, CMTime pt
                 sample(e, (const uint8_t *)annex.bytes, annex.length, pts, duration, &buffer) : kVTVideoEncoderMalfunctionErr;
         }
 #else
+        void *y_base = CVPixelBufferGetBaseAddressOfPlane(image, 0);
+        void *uv_base = CVPixelBufferGetBaseAddressOfPlane(image, 1);
+        size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
+        size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(image, 1);
+        if (!y_base || !uv_base || y_stride < (size_t)w || uv_stride < (size_t)w ||
+            CVPixelBufferGetHeightOfPlane(image, 0) < (size_t)h ||
+            CVPixelBufferGetHeightOfPlane(image, 1) < (size_t)h / 2) {
+            CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+            return kVTParameterErr;
+        }
         iris_encode_frame frame = {e->sid, force ? IRIS_ENCODE_FORCE_IDR : 0u,
-            (uintptr_t)CVPixelBufferGetBaseAddressOfPlane(image, 0),
-            (uintptr_t)CVPixelBufferGetBaseAddressOfPlane(image, 1),
-            (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(image, 0),
-            (uint32_t)CVPixelBufferGetBytesPerRowOfPlane(image, 1), (uintptr_t)e->output, IRIS_MAX_BITSTREAM_BYTES, 0};
-        int result = ioctl(e->fd, IRIS_IOC_ENCODE_FRAME, &frame);
+            (uintptr_t)y_base, (uintptr_t)uv_base,
+            (uint32_t)y_stride, (uint32_t)uv_stride, (uintptr_t)e->output, IRIS_MAX_BITSTREAM_BYTES, 0};
+        int result = avc_sys_ioctl(e->fd, IRIS_IOC_ENCODE_FRAME, &frame);
         CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
         err = result || frame.bytes > IRIS_MAX_BITSTREAM_BYTES ? kVTVideoEncoderMalfunctionErr :
             sample(e, e->output, frame.bytes, pts, duration, &buffer);
@@ -295,22 +423,26 @@ OSStatus complete(CFTypeRef, CMTime) { return noErr; } // No frames are held acr
 
 OSStatus supported(CFTypeRef, CFDictionaryRef *out)
 {
-    NSDictionary *number = @{(id)kVTPropertyTypeKey:(id)kVTPropertyType_Number,
-        (id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadWrite};
-    NSDictionary *boolean = @{(id)kVTPropertyTypeKey:(id)kVTPropertyType_Boolean,
-        (id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadWrite};
-    NSDictionary *acceleration = @{(id)kVTPropertyTypeKey:(id)kVTPropertyType_Boolean,
-        (id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadOnly};
-    NSDictionary *profile = @{(id)kVTPropertyTypeKey:(id)kVTPropertyType_Enumeration,
-        (id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadWrite,
-        (id)kVTPropertySupportedValueListKey:@[(id)ANNIBALE_AVC_PROFILE_LEVEL]};
-    *out = (CFDictionaryRef)[@{(id)kVTCompressionPropertyKey_AverageBitRate:number,
-        (id)kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder:acceleration,
-        (id)kVTCompressionPropertyKey_ExpectedFrameRate:number,
-        (id)kVTCompressionPropertyKey_AllowFrameReordering:boolean,
-        (id)kVTCompressionPropertyKey_MaxKeyFrameInterval:number,
-        (id)kVTCompressionPropertyKey_ProfileLevel:profile} copy];
-    return noErr;
+    @autoreleasepool {
+        NSDictionary *number = @{(id)kVTPropertyTypeKey:(id)kVTPropertyType_Number,
+            (id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadWrite};
+        NSDictionary *boolean = @{(id)kVTPropertyTypeKey:(id)kVTPropertyType_Boolean,
+            (id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadWrite};
+        NSDictionary *acceleration = @{(id)kVTPropertyTypeKey:(id)kVTPropertyType_Boolean,
+            (id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadOnly};
+        NSDictionary *profile = @{(id)kVTPropertyTypeKey:(id)kVTPropertyType_Enumeration,
+            (id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadWrite,
+            (id)kVTPropertySupportedValueListKey:supported_profile_levels()};
+        *out = (CFDictionaryRef)[@{(id)kVTCompressionPropertyKey_AverageBitRate:number,
+            (id)kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder:acceleration,
+            (id)kVTCompressionPropertyKey_ExpectedFrameRate:number,
+            (id)kVTCompressionPropertyKey_AllowFrameReordering:boolean,
+            (id)kVTCompressionPropertyKey_MaxKeyFrameInterval:number,
+            (id)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration:number,
+            (id)kVTCompressionPropertyKey_RealTime:boolean,
+            (id)kVTCompressionPropertyKey_ProfileLevel:profile} copy];
+        return noErr;
+    }
 }
 
 OSStatus get(CFTypeRef object, CFStringRef key, CFAllocatorRef, CFTypeRef *out)
@@ -325,7 +457,10 @@ OSStatus get(CFTypeRef object, CFStringRef key, CFAllocatorRef, CFTypeRef *out)
     else if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) *out = CFRetain(@(e->bitrate));
     else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) *out = CFRetain(@(e->fps));
     else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) *out = CFRetain(@(e->interval));
-    else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) *out = CFRetain(ANNIBALE_AVC_PROFILE_LEVEL);
+    else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration)) *out = CFRetain(@(e->interval_duration));
+    else if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) *out = CFRetain(e->realtime ? kCFBooleanTrue : kCFBooleanFalse);
+    else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel))
+        *out = CFRetain(e->profile_level ? e->profile_level : ANNIBALE_AVC_PROFILE_LEVEL);
     else return kVTPropertyNotSupportedErr;
     return noErr;
 }
@@ -334,25 +469,56 @@ OSStatus set(CFTypeRef object, CFStringRef key, CFTypeRef value)
 {
     Encoder *e = storage(object);
     if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering))
-        return value == kCFBooleanFalse ? noErr : kVTPropertyNotSupportedErr;
-    if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel))
-        return value && CFEqual(value, ANNIBALE_AVC_PROFILE_LEVEL) ? noErr : kVTParameterErr;
-    if (!value || CFGetTypeID(value) != CFNumberGetTypeID()) return kVTPropertyNotSupportedErr;
-    int n = [(NSNumber *)value intValue];
-    if (n <= 0) return kVTParameterErr;
-#ifndef ANNIBALE_OPENH264
-    if ((CFEqual(key, kVTCompressionPropertyKey_AverageBitRate) && n < IRIS_AVC_MIN_BITRATE) ||
-        (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval) && n > IRIS_AVC_MAX_INTERVAL))
+        return (value == kCFBooleanFalse || value == kCFBooleanTrue) ? noErr : kVTParameterErr;
+    if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) {
+        if (!value || value == kCFBooleanFalse) { e->realtime = false; return noErr; }
+        if (value == kCFBooleanTrue) { e->realtime = true; return noErr; }
         return kVTParameterErr;
-#endif
-    int *target;
-    if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate) && n <= 50000000) target = &e->bitrate;
-    else if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate) && n <= 60) target = &e->fps;
-    else if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval) && n <= 10000) target = &e->interval;
-    else return kVTPropertyNotSupportedErr;
-    if (*target == n) return noErr;
-    *target = n;
-    stop(e);
+    }
+    if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
+        if (!accepted_profile_level(value)) return kVTParameterErr;
+        CFStringRef next = (CFStringRef)CFRetain(value);
+        if (e->profile_level) CFRelease(e->profile_level);
+        e->profile_level = next;
+        return noErr;
+    }
+    bool is_bitrate = CFEqual(key, kVTCompressionPropertyKey_AverageBitRate);
+    bool is_fps = CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate);
+    bool is_interval = CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval);
+    bool is_duration = CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration);
+    if (!is_bitrate && !is_fps && !is_interval && !is_duration) return kVTPropertyNotSupportedErr;
+    if (!value || CFGetTypeID(value) != CFNumberGetTypeID()) return kVTParameterErr;
+    double d = 0.0;
+    if (!CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &d) || !isfinite(d)) return kVTParameterErr;
+    if (is_bitrate) {
+        if (d <= 0.0) return kVTParameterErr;
+        int next = clamp_double_to_int(d, min_bitrate(), 50000000);
+        if (next != e->bitrate) { e->bitrate = next; stop(e); }
+        return noErr;
+    }
+    if (is_fps) {
+        if (d <= 0.0) return kVTParameterErr;
+        int next_fps = clamp_double_to_int(d, 1, 60);
+        int next_interval = e->interval_duration > 0.0 ?
+            clamp_double_to_int(e->interval_duration * next_fps, 1, max_keyframe_interval()) : e->interval;
+        if (next_fps != e->fps || next_interval != e->interval) {
+            e->fps = next_fps;
+            e->interval = next_interval;
+            stop(e);
+        }
+        return noErr;
+    }
+    if (is_interval) {
+        if (d < 0.0) return kVTParameterErr;
+        int next = d == 0.0 ? 60 : clamp_double_to_int(d, 1, max_keyframe_interval());
+        e->interval_duration = 0.0;
+        if (next != e->interval) { e->interval = next; stop(e); }
+        return noErr;
+    }
+    if (d < 0.0) return kVTParameterErr;
+    e->interval_duration = d;
+    int next = d == 0.0 ? 60 : clamp_double_to_int(d * e->fps, 1, max_keyframe_interval());
+    if (next != e->interval) { e->interval = next; stop(e); }
     return noErr;
 }
 
@@ -360,25 +526,25 @@ OSStatus set(CFTypeRef object, CFStringRef key, CFTypeRef value)
 struct Base {
     size_t version, bytes;
     void *initialize;
-    decltype(invalidate) *__ptrauth(ptrauth_key_asia, 1, 0x3af8) close;
-    decltype(finalize) *__ptrauth(ptrauth_key_asia, 1, 0x5680) destroy;
+    decltype(invalidate) *AVC_PTRAUTH_FUNC(0x3af8) close;
+    decltype(finalize) *AVC_PTRAUTH_FUNC(0x5680) destroy;
     void *description;
-    decltype(get) *__ptrauth(ptrauth_key_asia, 1, 0x9725) copy;
-    decltype(set) *__ptrauth(ptrauth_key_asia, 1, 0x2724) property;
+    decltype(get) *AVC_PTRAUTH_FUNC(0x9725) copy;
+    decltype(set) *AVC_PTRAUTH_FUNC(0x2724) property;
     void *equal, *hash;
 };
 struct ClassMethods {
     size_t version;
-    decltype(start) *__ptrauth(ptrauth_key_asia, 1, 0x6411) begin;
-    decltype(encode) *__ptrauth(ptrauth_key_asia, 1, 0x89f7) frame;
-    decltype(complete) *__ptrauth(ptrauth_key_asia, 1, 0x434e) drain;
-    decltype(supported) *__ptrauth(ptrauth_key_asia, 1, 0x78fe) props;
+    decltype(start) *AVC_PTRAUTH_FUNC(0x6411) begin;
+    decltype(encode) *AVC_PTRAUTH_FUNC(0x89f7) frame;
+    decltype(complete) *AVC_PTRAUTH_FUNC(0x434e) drain;
+    decltype(supported) *AVC_PTRAUTH_FUNC(0x78fe) props;
     void *optional[17];
 };
 struct Table {
     uintptr_t reserved;
-    const Base *__ptrauth(ptrauth_key_asda, 1, 0xb911) base;
-    const ClassMethods *__ptrauth(ptrauth_key_asda, 1, 0x076b) derived;
+    const Base *AVC_PTRAUTH_DATA(0xb911) base;
+    const ClassMethods *AVC_PTRAUTH_DATA(0x076b) derived;
 };
 const Base base = {1, sizeof(Encoder), nullptr, invalidate, finalize, nullptr, get, set, nullptr, nullptr};
 const ClassMethods methods = {3, start, encode, complete, supported, {}};
@@ -393,9 +559,12 @@ OSStatus create(CMVideoCodecType type, CFAllocatorRef allocator, CFTypeRef *out)
 #ifndef ANNIBALE_OPENH264
         e->fd = -1;
 #endif
+        e->profile_level = (CFStringRef)CFRetain(ANNIBALE_AVC_PROFILE_LEVEL);
+        e->interval_duration = 0.0;
         e->bitrate = 4000000;
         e->interval = 60;
         e->fps = 30;
+        e->realtime = false;
     }
     return err;
 }
@@ -408,12 +577,12 @@ extern "C" OSStatus annibale_register_avc(bool mirroring)
         NSDictionary *info = @{@"CMClassImplementationID":@"org.hackios.avc.openh264",
             (id)kVTVideoEncoder_EncoderNameKey:@"OpenH264", (id)kVTVideoEncoder_Rating:@90,
             (id)kVTVideoEncoder_IsHardwareAccelerated:@NO, (id)kVTVideoEncoder_AllowSandboxedEncode:@YES,
-            (id)kVTVideoEncoderInfo_SupportedProfileArray:@[@(ANNIBALE_AVC_PROFILE_IDC)]};
+            (id)kVTVideoEncoderInfo_SupportedProfileArray:@[@(66)]};
 #else
         NSDictionary *info = @{@"CMClassImplementationID":@"org.hackios.avc.iris",
             (id)kVTVideoEncoder_EncoderNameKey:@"Qualcomm Iris AVC", (id)kVTVideoEncoder_Rating:@90,
             (id)kVTVideoEncoder_IsHardwareAccelerated:@YES, (id)kVTVideoEncoder_AllowSandboxedEncode:@YES,
-            (id)kVTVideoEncoderInfo_SupportedProfileArray:@[@(ANNIBALE_AVC_PROFILE_IDC)]};
+            (id)kVTVideoEncoderInfo_SupportedProfileArray:@[@(66), @(77), @(100)]};
 #endif
         OSStatus status = VTRegisterVideoEncoderWithInfo(kCMVideoCodecType_H264, (CFDictionaryRef)info, create);
         if (!status && mirroring) {

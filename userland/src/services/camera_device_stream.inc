@@ -470,9 +470,92 @@ worker_stamp(struct preview_timing *timing, enum worker_step step, uint64_t wall
 	}
 }
 
+struct frame_picture {
+	CVPixelBufferRef pb;
+	uint32_t         pf, width, height;
+};
+
+static void
+copy_plane_rows(uint8_t *dst, size_t dst_stride, const uint8_t *src, size_t src_stride, size_t row_bytes, size_t rows)
+{
+	for (size_t y = 0; y < rows; y++) {
+		memcpy(dst + y * dst_stride, src + y * src_stride, row_bytes);
+	}
+}
+
+/*
+ * Copy an already-rendered moving picture from the same sensor frame when another active
+ * output (for example PrimaryScaler + SecondaryScaler + IntermediateTap during video capture)
+ * asks for the exact same pixel format and dimensions. Avoids repeating full CPU Bayer RAW10
+ * demosaic while keeping per-output pixels bit-exact.
+ */
+static bool
+copy_rendered_picture(CVPixelBufferRef dst, CVPixelBufferRef src, uint32_t pf, uint32_t width, uint32_t height)
+{
+	bool ok = false;
+
+	if (dst == src) {
+		return true;
+	}
+	if (CVPixelBufferLockBaseAddress(src, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return false;
+	}
+	if (CVPixelBufferLockBaseAddress(dst, 0) != kCVReturnSuccess) {
+		CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+		return false;
+	}
+	if (pf == PF_BGRA) {
+		size_t row_bytes = (size_t)width * 4;
+		const uint8_t *sb = CVPixelBufferGetBaseAddress(src);
+		uint8_t *db = CVPixelBufferGetBaseAddress(dst);
+		size_t ss = CVPixelBufferGetBytesPerRow(src);
+		size_t ds = CVPixelBufferGetBytesPerRow(dst);
+
+		if (CVPixelBufferGetPlaneCount(src) == 0 && CVPixelBufferGetPlaneCount(dst) == 0 &&
+		    CVPixelBufferGetWidth(src) == width && CVPixelBufferGetHeight(src) == height &&
+		    CVPixelBufferGetWidth(dst) == width && CVPixelBufferGetHeight(dst) == height &&
+		    sb != NULL && db != NULL && ss >= row_bytes && ds >= row_bytes) {
+			copy_plane_rows(db, ds, sb, ss, row_bytes, height);
+			ok = true;
+		}
+	} else if (pf == PF_420F || pf == PF_420V || pf == PF_X420 || pf == PF_XF20 || pf == PF_X422) {
+		size_t bps = (pf == PF_420F || pf == PF_420V) ? 1 : 2;
+		size_t y_row_bytes = (size_t)width * bps;
+
+		if (CVPixelBufferGetPlaneCount(src) == 2 && CVPixelBufferGetPlaneCount(dst) == 2) {
+			const uint8_t *sy = CVPixelBufferGetBaseAddressOfPlane(src, 0);
+			const uint8_t *su = CVPixelBufferGetBaseAddressOfPlane(src, 1);
+			uint8_t *dy = CVPixelBufferGetBaseAddressOfPlane(dst, 0);
+			uint8_t *du = CVPixelBufferGetBaseAddressOfPlane(dst, 1);
+			size_t sys = CVPixelBufferGetBytesPerRowOfPlane(src, 0);
+			size_t sus = CVPixelBufferGetBytesPerRowOfPlane(src, 1);
+			size_t dys = CVPixelBufferGetBytesPerRowOfPlane(dst, 0);
+			size_t dus = CVPixelBufferGetBytesPerRowOfPlane(dst, 1);
+			size_t uv_w = CVPixelBufferGetWidthOfPlane(src, 1);
+			size_t uv_h = CVPixelBufferGetHeightOfPlane(src, 1);
+			size_t uv_row_bytes = uv_w * 2 * bps;
+
+			if (sy != NULL && su != NULL && dy != NULL && du != NULL &&
+			    CVPixelBufferGetHeightOfPlane(src, 0) >= height &&
+			    CVPixelBufferGetHeightOfPlane(dst, 0) >= height &&
+			    CVPixelBufferGetWidthOfPlane(dst, 1) == uv_w &&
+			    CVPixelBufferGetHeightOfPlane(dst, 1) == uv_h &&
+			    sys >= y_row_bytes && dys >= y_row_bytes &&
+			    sus >= uv_row_bytes && dus >= uv_row_bytes) {
+				copy_plane_rows(dy, dys, sy, sys, y_row_bytes, height);
+				copy_plane_rows(du, dus, su, sus, uv_row_bytes, uv_h);
+				ok = true;
+			}
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(dst, 0);
+	CVPixelBufferUnlockBaseAddress(src, kCVPixelBufferLock_ReadOnly);
+	return ok;
+}
+
 static void
 deliver(struct stream *s, struct output *out, const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw,
-    CFDictionaryRef metadata, struct preview_timing *timing)
+    CFDictionaryRef metadata, struct preview_timing *timing, struct frame_picture *rendered, unsigned *rendered_count)
 {
 	uint32_t pf, width, height;
 	if (timing != NULL) {
@@ -482,6 +565,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	CVPixelBufferRef pb = picture_buffer(out, &pf, &width, &height);
 	struct shot_env env;
 	bool is_still;
+	bool reused = false;
 
 	if (pb == NULL) {
 		return;
@@ -490,7 +574,23 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 	if (timing != NULL) {
 		timing->render_begin = mach_absolute_time();
 	}
-	render_picture(out, pb, pf, width, height, isp, f, raw, is_still);
+	if (!is_still && rendered != NULL && rendered_count != NULL) {
+		for (unsigned k = 0; k < *rendered_count; k++) {
+			if (rendered[k].pf == pf && rendered[k].width == width && rendered[k].height == height &&
+			    copy_rendered_picture(pb, rendered[k].pb, pf, width, height)) {
+				reused = true;
+				break;
+			}
+		}
+	}
+	if (!reused) {
+		render_picture(out, pb, pf, width, height, isp, f, raw, is_still);
+		if (!is_still && rendered != NULL && rendered_count != NULL && *rendered_count < OUTPUTS) {
+			rendered[(*rendered_count)++] = (struct frame_picture){
+				CVPixelBufferRetain(pb), pf, width, height
+			};
+		}
+	}
 	if (timing != NULL) {
 		timing->render_end = mach_absolute_time();
 	}

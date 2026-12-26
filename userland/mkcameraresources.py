@@ -29,6 +29,13 @@ frames only, and the capture graph or photo coordinator fails when the resources
   studio array and Apple ANE/E5RT for SoundAnalysis AudioRemix; K90 has a single main mic and
   no Apple ANE, so SoundAnalysis errors out and triggers AudioRemixSubscriber's re-entrant
   dispatch_sync trap in cameracaptured when switching to Video mode.
+- Variants, 7MP-10Bit: V57 device format Variants entries advertise only 10-bit HDR video
+  formats ('x420', 'x422'), which make Camera enter 10-bit HDR Video mode by default and render
+  preview surfaces into 2-plane 'p420' (MTLPixelFormat 546) that backboardd's Metal layer
+  rejects; K90's ISP outputs 8-bit SDR only.
+- HEVCPreferred: AVCaptureDeviceCommonSettings.HEVCPreferred defaults Camera video recording to
+  HEVC ('hvc1') on CPU software VCPHEVC, which cannot sustain real-time 1080p capture; setting
+  it to False keeps Camera on H.264 ('avc1') so SM8750 Iris hardware encoding handles recording.
 """
 
 import argparse
@@ -55,6 +62,7 @@ ISP_FEATURES = (
     "geometricDistortionCorrection", "geometricDistortionCorrectionForSmartCropEnabled",
     "IntelligentDistortionCorrectionSupported",
     "cinematicAudioCaptureSupported",
+    "HEVCPreferred",
 )
 OMITTED_KEYS = (
     "stillImageDepthDataType", "SupportedDepthDataFormats",
@@ -66,6 +74,7 @@ OMITTED_KEYS = (
     "SmartStyleRenderingVersion", "SemanticRenderingVersion",
     "SemanticDevelopmentVersion", "SubjectRelightingPreviewVersion",
     "SupportedSemanticSegmentationMatteURNs",
+    "Variants", "7MP-10Bit",
 )
 
 

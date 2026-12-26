@@ -316,7 +316,7 @@ shared_vendor(id self, SEL selector)
 	return NULL;
 }
 
-static void
+static bool
 flashlight_set(uint32_t level)
 {
 	ssize_t written = write(torch, &level, sizeof(level));
@@ -326,6 +326,7 @@ flashlight_set(uint32_t level)
 		say("annibale: mediaserverd: the flashlight at %u of 1000%s\n", level, written == (ssize_t)sizeof(level) ? "" :
 		    " (NOT TAKEN by /dev/annibale-torch)");
 	}
+	return written == (ssize_t)sizeof(level);
 }
 
 /* the vendor's: one client, one device, always available to it */
@@ -386,7 +387,9 @@ flashlight_stream_set(__unused id self, __unused SEL selector, id key, id value)
 			CFNumberGetValue((CFNumberRef)value, kCFNumberFloatType, &level);
 		}
 		level = level < 0 ? 0 : level > 1 ? 1 : level;
-		flashlight_set((uint32_t)(level * 1000 + 0.5f));
+		if (!flashlight_set((uint32_t)(level * 1000 + 0.5f))) {
+			return -12783;  /* kFigBaseObjectError_PropertyNotFound / unavailable */
+		}
 	}
 	return 0;
 }
