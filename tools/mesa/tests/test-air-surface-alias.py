@@ -68,6 +68,7 @@ struct rwa_texture {
     unsigned references;
     struct rwa_device *device;
     struct pipe_resource *res;
+    struct rwa_texture *storage_owner;
     struct rwa_buffer_texture *backing;
     uint8_t *pixels;
     const char *format_name;
@@ -210,6 +211,29 @@ int main(void) {
     assert(buffer_texture_sync_aliases(&s3, why, sizeof(why)) == 0 && g_downloads == 0 && bs1.written);
     assert(buffer_texture_sync_aliases(&s2, why, sizeof(why)) == 0 && g_downloads == 1u && g_uploads == 1u && !bs1.written);
     assert(s2.pixels[0] == 0x55);
+
+    /* 5. Texture views (storage_owner != NULL, backing == NULL) must resolve owner backing. */
+    struct rwa_texture v2 = {
+        .references = 1, .device = &dev, .res = &r2, .storage_owner = &t2,
+        .backing = NULL, .pixels = t2.pixels, .format_name = "BGRA8_sRGB",
+    };
+    memset(t1.pixels, 0xab, 64);
+    mark_written(&t1);
+    g_uploads = g_downloads = 0;
+    assert(buffer_texture_sync_aliases(&v2, why, sizeof(why)) == 0);
+    assert(g_downloads == 1u && g_uploads == 1u && !bt1->written && dev.written_buffer_textures == 0);
+    assert(t2.pixels[0] == 0xab && t2.pixels[63] == 0xab && surface_a[0] == 0xab);
+
+    struct rwa_texture sv2 = {
+        .references = 1, .device = &dev, .res = &r2, .storage_owner = &s2,
+        .backing = NULL, .pixels = s2.pixels, .format_name = "BGRA8_sRGB",
+    };
+    memset(s1.pixels, 0xcd, 64);
+    mark_written(&s1);
+    g_uploads = g_downloads = 0;
+    assert(buffer_texture_sync_aliases(&sv2, why, sizeof(why)) == 0);
+    assert(g_downloads == 1u && g_uploads == 1u && !bs1.written && dev.written_buffer_textures == 0);
+    assert(s2.pixels[0] == 0xcd && s2.pixels[31] == 0xcd && s2.pixels[32] == 0x00);
 
     free(b1.map); free(b2.map); free(b3.map); free(shared_buf.map);
     free(t1.pixels); free(t2.pixels); free(t3.pixels);

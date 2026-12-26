@@ -778,7 +778,8 @@ buffer_texture_sync_aliases(struct rwa_texture *t, char *why, size_t why_size)
 {
    if (!t || __atomic_load_n(&t->device->written_buffer_textures, __ATOMIC_ACQUIRE) == 0)
       return 0;
-   struct rwa_buffer_texture *target = __atomic_load_n(&t->backing, __ATOMIC_ACQUIRE);
+   struct rwa_texture *owner = t->storage_owner ? t->storage_owner : t;
+   struct rwa_buffer_texture *target = __atomic_load_n(&owner->backing, __ATOMIC_ACQUIRE);
    if (!target || !target->source)
       return 0;
    struct rwa_btex_pin stack[16], *pins = NULL;
