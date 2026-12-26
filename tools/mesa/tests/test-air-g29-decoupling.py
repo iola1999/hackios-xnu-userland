@@ -225,7 +225,16 @@ struct pipe_viewport_state { int dummy; };
 struct pipe_stencil_ref { int dummy; };
 struct pipe_scissor_state { int dummy; };
 struct pipe_blend_state { int dummy; };
-struct pipe_depth_stencil_alpha_state { int dummy; };
+struct pipe_depth_stencil_alpha_state {
+   unsigned alpha_enabled, alpha_func;
+   float alpha_ref_value;
+};
+struct rwa_render_shape {
+   unsigned alpha_test_enabled, alpha_test_function;
+   unsigned opengl_mode_enabled, clip_distance_enable_mask;
+};
+struct rwa_alpha_state_entry { void *cso; };
+struct rwa_rast_state_entry { void *cso; };
 struct pipe_rasterizer_state {
    unsigned cull_face, half_pixel_center, bottom_edge_rule;
    unsigned depth_clip_near, depth_clip_far, clip_halfz;
@@ -369,13 +378,20 @@ struct rwa_render {
    struct rwa_device *device;
    void *mem_ctx;
    struct air_shader_info vinfo;
+   struct rwa_render_shape shape;
    struct rwa_vertex_state vstate;
    struct rwa_slot vert_slots[RWA_MAX_TEXTURES];
    bool vert_compare_sampler[RWA_MAX_TEXTURES];
    bool generated_vertex;
-   void *fs_cso, *vs_cso, *yuv_fs_cso;
+   void *fs_cso, *vs_cso, *vs_window_cso, *pointflip_fs_cso, *yuv_fs_cso[2];
    struct rwa_vertex_cso_entry *cached_vcso_entry;
-   void *blend, *dsa, *rast, *rast_scissor, *velem;
+   void *blend, *dsa, *velem;
+   struct pipe_depth_stencil_alpha_state dsa_state;
+   unsigned alpha_func;
+   struct rwa_alpha_state_entry alpha_states[8];
+   unsigned rast_clip_planes;
+   bool rast_multisample;
+   struct rwa_rast_state_entry rast_states[8];
    struct pipe_resource *vbuf;
    void *frag_own_sampler[RWA_MAX_TEXTURES];
    void *vert_own_sampler[RWA_MAX_TEXTURES];
@@ -397,6 +413,11 @@ static void say(char *why, size_t why_size, const char *fmt, ...) {
    }
 }
 static const char *rwa_device_name(struct rwa_device *d) { return d && d->software ? "soft" : "gpu"; }
+static bool compare_function_from_metal(unsigned f, unsigned *out, const char *what, char *why, size_t why_size) {
+   (void)what; (void)why; (void)why_size;
+   *out = f;
+   return true;
+}
 static void *ralloc_context(void *p) { (void)p; return malloc(1); }
 static void ralloc_free(void *p) { free(p); }
 static char *ralloc_strdup(void *ctx, const char *s) { (void)ctx; return s ? strdup(s) : NULL; }
@@ -541,7 +562,7 @@ run_render_cso_create(struct rwa_device *device, const void *vbc, size_t vsz, co
    render->mem_ctx = ralloc_context(NULL);
    unsigned fetched = 0;
    struct pipe_blend_state blend = {{ 0 }};
-   unsigned zs_format = 0, samples = 1;
+   unsigned samples = 1;
    char why[256] = {{ 0 }};
    size_t why_size = sizeof(why);
    const void *vertex_bitcode = vbc;
@@ -549,11 +570,15 @@ run_render_cso_create(struct rwa_device *device, const void *vbc, size_t vsz, co
    const char *vertex_entry = ventry;
    nir_shader fs_dummy = {{ .info.stage = MESA_SHADER_FRAGMENT }};
    nir_shader vs_dummy = {{ .info.stage = MESA_SHADER_VERTEX }};
+   nir_shader vs_window_dummy = {{ .info.stage = MESA_SHADER_VERTEX }};
    nir_shader *fs_prep = &fs_dummy;
    nir_shader *vs_prep = &vs_dummy;
+   nir_shader *vs_window_prep = &vs_window_dummy;
    render->cached_vcso_entry = rwa_vertex_cso_lookup(device, vertex_bitcode, vertex_size, vertex_entry);
-   if (render->cached_vcso_entry)
+   if (render->cached_vcso_entry) {{
       render->vs_cso = render->cached_vcso_entry->vs_cso;
+      render->vs_window_cso = render->cached_vcso_entry->vs_window_cso;
+   }}
 {cso_branch}
    assert(cso_ok);
    return render;

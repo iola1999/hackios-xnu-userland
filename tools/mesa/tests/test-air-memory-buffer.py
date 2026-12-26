@@ -180,6 +180,8 @@ drmIoctl(int fd, unsigned long request, void *arg)
    return -1;
 }
 
+#define rwa_drm_ioctl drmIoctl
+
 static struct pipe_resource *
 stub_resource_from_handle(struct pipe_screen *screen, const struct pipe_resource *templ,
                           struct winsys_handle *whandle, unsigned usage)

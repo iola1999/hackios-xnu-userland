@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 #include "air_metal.h"
 #define RWA_LOCKED
@@ -15,9 +16,18 @@
 #define PIPE_CLEAR_STENCIL 2u
 #define PIPE_BIND_RENDER_TARGET 1u
 #define PIPE_BIND_DEPTH_STENCIL 2u
+#define PIPE_BIND_SAMPLER_VIEW 4u
+#define PIPE_TEXTURE_2D 2u
+#define PIPE_USAGE_DEFAULT 0u
 #define MIN2(a,b) ((a) < (b) ? (a) : (b))
 union pipe_color_union { float f[4]; unsigned ui[4]; };
-struct pipe_resource { unsigned nr_samples, bind, format, refs, width0, height0; float pixel[4]; double depth; unsigned stencil; };
+struct pipe_resource {
+ unsigned target, nr_samples, bind, format, refs, width0, height0, depth0, array_size, usage;
+ bool heap_owned;
+ float pixel[4];
+ double depth;
+ unsigned stencil;
+};
 struct pipe_surface { struct pipe_resource *texture; unsigned format, level, layer; };
 struct pipe_framebuffer_state {
  unsigned nr_cbufs, width, height, samples;
@@ -32,14 +42,18 @@ struct pipe_blit_info {
  } src, dst;
  unsigned mask, filter;
 };
+struct pipe_screen {
+ struct pipe_resource *(*resource_create)(struct pipe_screen *, const struct pipe_resource *);
+};
 struct pipe_context {
  void (*blit)(struct pipe_context *, const struct pipe_blit_info *);
  void (*clear)(struct pipe_context *, unsigned, unsigned, unsigned, const void *,
                const union pipe_color_union *, double, unsigned);
  struct pipe_framebuffer_state fb;
- unsigned calls;
+ unsigned calls, blits;
+ int last_blit_src_y, last_blit_src_h;
 };
-struct rwa_device { struct pipe_context *pipe; };
+struct rwa_device { struct pipe_screen *screen; struct pipe_context *pipe; };
 struct rwa_texture {
  struct rwa_device *device;
  struct pipe_resource *res;
@@ -74,7 +88,10 @@ static unsigned texture_format(struct rwa_texture *t) { return t->res->format; }
 static void texture_written(struct rwa_texture *t) { t->written++; }
 static void pipe_resource_reference(struct pipe_resource **p, struct pipe_resource *r) {
  if (r) r->refs++;
- if (*p) { assert((*p)->refs); (*p)->refs--; }
+ if (*p) {
+  assert((*p)->refs);
+  if (--(*p)->refs == 0 && (*p)->heap_owned) free(*p);
+ }
  *p = r;
 }
 static void state_framebuffer(struct rwa_device *d, struct pipe_framebuffer_state *fb) {
@@ -170,11 +187,55 @@ check(int condition, const char *name)
 	return 0;
 }
 
+static struct pipe_resource *
+stub_resource_create(struct pipe_screen *screen, const struct pipe_resource *tmpl)
+{
+ (void)screen;
+ struct pipe_resource *r = calloc(1, sizeof(*r));
+ assert(r);
+ *r = *tmpl;
+ r->refs = 1;
+ r->heap_owned = true;
+ return r;
+}
+
+static void
+record_blit(struct pipe_context *p, const struct pipe_blit_info *info)
+{
+ p->blits++;
+ p->last_blit_src_y = info->src.box.y;
+ p->last_blit_src_h = info->src.box.height;
+}
+
+static void
+test_inplace_yinvert_resolve(void)
+{
+ struct pipe_screen screen = { .resource_create = stub_resource_create };
+ struct pipe_context pipe = { .clear = record_clear, .blit = record_blit };
+ struct rwa_device device = { .screen = &screen, .pipe = &pipe };
+ struct pipe_resource res = { .nr_samples = 1, .refs = 1, .bind = PIPE_BIND_RENDER_TARGET, .format = 80 };
+ struct rwa_texture tex = { .device = &device, .res = &res,
+  .shape = { .pixel_format = 80, .type = 2, .width = 4, .height = 6 } };
+ struct rwa_texture *colors[1] = { &tex };
+ struct rwa_texture *resolves[1] = { &tex };
+ float rgba[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+ struct rwa_draw pass = {
+  .color = colors, .resolve = resolves, .color_count = 1,
+  .clear_color = rgba, .discard = 1u << 8, .resolve_yinvert_mask = 1u,
+ };
+ char why[128];
+ assert(rwa_render_clear(&device, &pass, why, sizeof(why)) == 0);
+ assert(pipe.blits == 2 && pipe.last_blit_src_y == 6 && pipe.last_blit_src_h == -6);
+ state_framebuffer(&device, &(struct pipe_framebuffer_state){0});
+ assert(res.refs == 1);
+}
+
 int
 main(void)
 {
 	test_pass_without_draw();
 	test_depth_view_and_references();
+	test_inplace_yinvert_resolve();
 	const float colors[8][4] = {
 		{ 0.1f, 0.2f, 0.3f, 0.4f },
 		{ 0.8f, 0.7f, 0.6f, 0.5f },

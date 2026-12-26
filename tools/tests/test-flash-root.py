@@ -172,6 +172,7 @@ int main(void) {
 
 def main():
     root = Path(__file__).resolve().parents[2]
+    boot_args_header = (root / "userland/src/annibale_boot_args.h").read_text()
     source = (root / "userland/src/boot/init.c").read_text()
     # Compile the current implementation, including its check() failure accounting.
     start = source.index("#define PATTERN_SIZE")
@@ -184,7 +185,7 @@ def main():
         directory = Path(temp)
         c_file = directory / "flash-root.c"
         binary = directory / "flash-root-test"
-        c_file.write_text(HEADER + source[start:end] + mounts[mount_start:mount_end] + TEST_MAIN)
+        c_file.write_text(HEADER + boot_args_header + source[start:end] + mounts[mount_start:mount_end] + TEST_MAIN)
         subprocess.run(compiler + ["-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                                    str(c_file), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)

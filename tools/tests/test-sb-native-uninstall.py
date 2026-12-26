@@ -147,6 +147,18 @@ static void sb26_install_rate(uintptr_t slide) { (void)slide; rate_calls++; }
 static void install_powerdown_hooks(void) { power_calls++; }
 static void install_airdrop_hooks(Class c) { (void)c; }
 static void install_calendar_icon_hooks(Class c) { (void)c; }
+static int fod_hud_calls, observe_calls, refresh_calls, cfpref_calls;
+static void sb26_install_fod_hud(void) { fod_hud_calls++; }
+static void sb26_observe_notification(const char *name, void (^block)(id)) { (void)name; (void)block; observe_calls++; }
+static void sb26_refresh_fod_target(void) { refresh_calls++; }
+static void stub_CFPreferencesSetValue(CFStringRef k, CFPropertyListRef v, CFStringRef app, CFStringRef u, CFStringRef h) {
+    (void)k; (void)v; (void)app; (void)u; (void)h; cfpref_calls++;
+}
+static Boolean stub_CFPreferencesSynchronize(CFStringRef app, CFStringRef u, CFStringRef h) {
+    (void)app; (void)u; (void)h; return true;
+}
+#define CFPreferencesSetValue stub_CFPreferencesSetValue
+#define CFPreferencesSynchronize stub_CFPreferencesSynchronize
 '''
 
 MAIN = r'''
