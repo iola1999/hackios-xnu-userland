@@ -6,7 +6,7 @@
 
 ## 1. 获取
 
-本仓库作为顶层工作区的子模块检出在 `hackios-xnu-userland/`，与 [K90 内核仓库](https://github.com/iola1999/hackios-xnu-kernel)并列：
+本仓库是顶层工作区的子模块，检出在 `hackios-xnu-userland/`，与 [K90 内核仓库](https://github.com/iola1999/hackios-xnu-kernel-redmi-k90-annibale)并列：
 
 ```sh
 git submodule update --init --recursive

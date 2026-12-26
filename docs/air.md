@@ -2,7 +2,7 @@
 
 This document preserves upstream AIR design notes and iOS 16.5 (20F66) measurements. Its corpus totals, device observations and historical file paths describe those runs; they have not been regenerated for the current K90 image.
 
-K90 uses iOS 26 and Mesa 26.2.5. See the workspace [architecture overview](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/plan/architecture.md), [Mesa 26.x notes](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/mesa-rebase-2026-10.md), and the kernel repository's [Metal driver](https://github.com/iola1999/hackios-xnu-kernel/tree/k90-port/tools/userland-driver). Current app and device results are tracked in the [experience and performance audit](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/backlog/experience-and-performance.md).
+K90 uses iOS 26 and Mesa 26.2.5. See the workspace [architecture overview](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/plan/architecture.md), [Mesa 26.x notes](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/analysis/mesa-rebase-2026-10.md), and the kernel repository's [Metal driver](https://github.com/iola1999/hackios-xnu-kernel-redmi-k90-annibale/tree/k90-port/tools/userland-driver). Current app and device results are tracked in the [experience and performance audit](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/docs/backlog/experience-and-performance.md).
 
 **K90 regression update, 15 December 2026.** The current host suite is the one used for the OpenGL ES renderer repair, and it supersedes the old iOS 16.5 pass counts below when describing this tree.
 
