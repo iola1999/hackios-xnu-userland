@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <IOKit/IOKitLib.h>
 #include "annibale_input.h"
+#include "input26_als_color.h"
 #include "input26_motion_fusion.h"
 
 static void say(const char *format, ...)
@@ -123,10 +124,6 @@ extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double 
 #define DIGITIZER_TAP_TO_WAKE           0x20000 /* not a change: the tap that is to wake the display */
 #define FIELD_IS_BUILT_IN               0x4
 #define FIELD_DIGITIZER_DISPLAY_INTEGRATED 0xb0019
-#define FIELD_ALS_RAW_CH0               0xc0001
-#define FIELD_ALS_RAW_CH1               0xc0002
-#define FIELD_ALS_BRIGHTNESS_CHANGED    0xc0005
-#define FIELD_ALS_ILLUMINANCE           0xc000b
 #define FIELD_TEMPERATURE_LEVEL         0x000f0000u
 #define PROXIMITY_MASK_NEAR             0x440
 
@@ -134,54 +131,6 @@ extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double 
 #define ANNIBALE_SENSORS_SET_SPU_ID      _IOW('S', 10, uint64_t)
 #define ANNIBALE_SENSORS_WAIT            _IOWR('S', 12, uint32_t)
 #define ANNIBALE_SENSORS_PROX_MODE       _IOW('S', 13, uint32_t)
-
-/* Sample source flags of the kernel driver (bsd/sys/annibale_sensors.h). The ALS service may be
- * registered only while one of these bits is set: the compile-time placeholder carries none of
- * them, so without real hardware data the system never hears of an ambient light sensor and the
- * auto-brightness control loop gets no input. INJECTED covers ALS-carrying writes only; a
- * proximity-only injection does not open the gate. */
-#define SENSOR_SRC_HW_I2C         0x02
-#define SENSOR_SRC_ADSP_SSC       0x04
-#define SENSOR_SRC_INJECTED       0x08
-#define SENSOR_SRC_ALS_PUBLISH    (SENSOR_SRC_HW_I2C | SENSOR_SRC_ADSP_SSC | SENSOR_SRC_INJECTED)
-
-struct annibale_sensor_sample {
-	uint64_t timestamp;
-	uint32_t als_lux;
-	uint32_t clear_raw;
-	uint32_t ir_raw;
-	uint32_t prox_raw;
-	uint16_t prox_distance_mm;
-	uint8_t  prox_near;
-	uint8_t  source_flags;
-};
-
-struct annibale_environment_snapshot_v1 {
-	struct annibale_sensor_sample sample;
-	uint64_t als_received_at;
-	uint64_t prox_received_at;
-};
-#define ANNIBALE_SENSORS_GET_ENVIRONMENT_V1 _IOR('S', 6, struct annibale_environment_snapshot_v1)
-_Static_assert(sizeof(struct annibale_environment_snapshot_v1) == 48, "environment snapshot ABI");
-
-struct annibale_environment_edge_v1 {
-	uint64_t received_at;
-	uint32_t sequence;
-	uint32_t near;
-};
-
-struct annibale_environment_snapshot_v2 {
-	struct annibale_environment_snapshot_v1 front;
-	uint64_t generation;
-	uint64_t back_received_at;
-	uint32_t back_als_lux;
-	uint32_t back_raw;
-	uint32_t valid;
-	uint32_t edge_count;
-	struct annibale_environment_edge_v1 edges[4];
-};
-#define ANNIBALE_SENSORS_GET_ENVIRONMENT_V2 _IOR('S', 9, struct annibale_environment_snapshot_v2)
-_Static_assert(sizeof(struct annibale_environment_snapshot_v2) == 144, "environment v2 ABI");
 
 struct annibale_motion_snapshot_v1 {
 	uint64_t received_at;
@@ -204,8 +153,6 @@ struct annibale_spu_event {
 	uint8_t data[256];
 };
 #define ANNIBALE_SENSORS_SPU_EVENT _IOW('S', 11, struct annibale_spu_event)
-
-_Static_assert(sizeof(struct annibale_sensor_sample) == 32, "annibale sensor sample size");
 
 #define MAX_FINGERS     10
 
@@ -363,20 +310,25 @@ tell_mode(int *fd, const char *device, unsigned long request, uint32_t mode)
     }
 }
 static pthread_mutex_t environment_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct annibale_environment_snapshot_v1 cached_environment;
+static struct annibale_environment_snapshot_v3 cached_environment;
 
 static IOHIDEventRef
-create_als_event(uint64_t ts, uint32_t lux, uint32_t clear_raw, uint32_t ir_raw)
+create_als_color_event(uint64_t ts, uint32_t lux, uint32_t clear_raw, uint32_t ir_raw, uint32_t cct_kelvin)
 {
 	IOHIDEventRef event = IOHIDEventCreateAmbientLightSensorEvent(NULL, ts ? ts : mach_absolute_time(), lux, 0);
 	if (!event) {
 		return NULL;
 	}
+	struct input26_cie_xyz xyz = input26_cct_lux_to_xyz(cct_kelvin, (double)lux);
 	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
 	IOHIDEventSetIntegerValue(event, FIELD_ALS_RAW_CH0, (CFIndex)clear_raw);
 	IOHIDEventSetIntegerValue(event, FIELD_ALS_RAW_CH1, (CFIndex)ir_raw);
 	IOHIDEventSetIntegerValue(event, FIELD_ALS_BRIGHTNESS_CHANGED, 0);
-	IOHIDEventSetFloatValue(event, FIELD_ALS_ILLUMINANCE, lux);
+	IOHIDEventSetIntegerValue(event, FIELD_ALS_COLOR_SPACE, HID_ALS_COLOR_SPACE_XYZ);
+	IOHIDEventSetFloatValue(event, FIELD_ALS_COLOR_COMP0, xyz.x);
+	IOHIDEventSetFloatValue(event, FIELD_ALS_COLOR_COMP1, xyz.y);
+	IOHIDEventSetFloatValue(event, FIELD_ALS_COLOR_COMP2, xyz.z);
+	IOHIDEventSetFloatValue(event, FIELD_ALS_ILLUMINANCE, (double)lux);
 	return event;
 }
 
@@ -434,17 +386,21 @@ service_copy_event(__unused void *target, void *refcon, __unused IOHIDServiceCli
 		return thermal_copy_event(type);
 	}
 	pthread_mutex_lock(&environment_lock);
-	struct annibale_environment_snapshot_v1 env = cached_environment;
+	struct annibale_environment_snapshot_v3 env3 = cached_environment;
 	pthread_mutex_unlock(&environment_lock);
-	if (type == HID_EVENT_TYPE_ALS && env.als_received_at) {
-		return create_als_event(env.als_received_at, env.sample.als_lux,
-		    env.sample.clear_raw, env.sample.ir_raw);
+	const struct annibale_environment_snapshot_v1 *env = &env3.v2.front;
+	if (type == HID_EVENT_TYPE_ALS && env->als_received_at) {
+		uint32_t cct = input26_env3_active_cct(&env3);
+		uint64_t ts = (cct != 0 && env3.cct_received_at > env->als_received_at) ?
+		    env3.cct_received_at : env->als_received_at;
+		return create_als_color_event(ts, env->sample.als_lux,
+		    env->sample.clear_raw, env->sample.ir_raw, cct);
 	}
-	if (type == HID_EVENT_TYPE_PROXIMITY && env.prox_received_at) {
+	if (type == HID_EVENT_TYPE_PROXIMITY && env->prox_received_at) {
 		if (atomic_load(&prox_detection_mode) == 0) {
 			return NULL;
 		}
-		return create_prox_event(env.prox_received_at, env.sample.prox_near != 0);
+		return create_prox_event(env->prox_received_at, env->sample.prox_near != 0);
 	}
 	return NULL;
 }
@@ -763,6 +719,23 @@ make_service_ext(IOHIDEventSystemClientRef client, const char *product, int page
         }
         CFDictionarySetValue(properties, CFSTR("Placement"), top);
         CFRelease(top);
+    } else if (page == HID_PAGE_APPLE_VENDOR && usage == HID_USAGE_APPLE_ALS) {
+        /* 23G90 CoreBrightness treats ALSSensorType = 9 as a color ALS for True Tone. */
+        CFNumberRef sensor_type = number(HID_ALS_SENSOR_TYPE_COLOR);
+        CFNumberRef front = number(1);
+        if (!sensor_type || !front) {
+            if (sensor_type) CFRelease(sensor_type);
+            if (front) CFRelease(front);
+            CFRelease(properties);
+            dispatch_release(made->opened_sem);
+            free(made);
+            return NULL;
+        }
+        CFDictionarySetValue(properties, CFSTR("ALSSensorType"), sensor_type);
+        CFDictionarySetValue(properties, CFSTR("Placement"), front);
+        CFDictionarySetValue(properties, CFSTR("Orientation"), front);
+        CFRelease(sensor_type);
+        CFRelease(front);
     }
     service = IOHIDVirtualServiceClientCreateWithCallbacks(client, properties, &service_callbacks, NULL, made);
     if (service == NULL) {

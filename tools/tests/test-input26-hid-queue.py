@@ -127,7 +127,7 @@ fixture_ioctl(int fd, unsigned long op, ...)
         errno = EAGAIN;
         return -1;
     }
-    if (op == ANNIBALE_SENSORS_GET_THERMAL_V1) {
+    if (op == ANNIBALE_SENSORS_GET_THERMAL_V1 || op == ANNIBALE_SENSORS_GET_ENVIRONMENT_V3) {
         errno = ENOTTY;
         return -1;
     }
