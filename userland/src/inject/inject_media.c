@@ -827,6 +827,8 @@ flashlight_classes(void)
 	stream_class = make_class("AnnibaleFlashlightStream", stream, sizeof(stream) / sizeof(stream[0]));
 }
 
+#include "media_video_caps.inc"
+
 /*
  * The class methods replaced, each as soon as its class exists. `expected` is the unslid address
  * of the code in iOS 16.5 (20F66); on iOS 26 (arm64e), methods are matched by selector via the
@@ -862,6 +864,9 @@ static struct replacement {
 	  &original_ms_allocate_pools, true, false },
 	{ "BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive", 0UL, (IMP)ms_prepare, &original_ms_prepare, true, false },
 	{ "BWMultiStreamCameraSourceNode", "start:", 0UL, (IMP)ms_start, &original_ms_start, true, false },
+	{ "FigCaptureSourceBacking",
+	  "initWithMediaType:attributes:cachedProperties:formats:missingFormatNames:synchronizedStreamUniqueIDs:unsynchronizedStreamUniqueIDs:",
+	  0UL, (IMP)source_backing_init, &original_source_backing_init, true, false },
 };
 
 /* ---- the Metal device leaves this process on iOS 16.5 when cvadepth-iOS.metallib is absent -------- */

@@ -18,6 +18,7 @@ H18_ANE_KEYS = (
     "IntelligentDistortionCorrectionSupported",
     "cinematicAudioCaptureSupported",
     "HEVCPreferred",
+    "UsesQuantizationScalingMatrix_H264_Steep_16_48",
 )
 V57_DIR = ROOT / "ios26/rootfs/System/Library/PrivateFrameworks/CMCapture.framework/V57"
 
@@ -42,6 +43,9 @@ class MkCameraResourcesTest(unittest.TestCase):
                 "cinematicAudioCaptureSupported": True,
                 "HEVCPreferred": True,
                 "keepMe": 42,
+            },
+            "AVH264Settings": {
+                "UsesQuantizationScalingMatrix_H264_Steep_16_48": True,
             },
             "AVCaptureDeviceFormats": {
                 "1080p30": {

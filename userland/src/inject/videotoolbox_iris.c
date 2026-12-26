@@ -1121,6 +1121,7 @@ register_iris_videotoolbox_decoders(void)
 
 #ifndef IRIS_VT_HOST_TEST
 #include "vcphevc_register.inc"
+#include "avfcapture_caps.inc"
 
 #ifdef ANNIBALE_AVC
 extern OSStatus annibale_register_avc(bool mirroring);
@@ -1141,5 +1142,6 @@ iris_plugin_init(void)
 	if (missing == NULL) {
 		iris_plugin_log("iris_vt: registered VCPHEVC software encoder for 'hvc1' (%d)\n", st);
 	}
+	annibale_align_avfcapture_caps();
 }
 #endif

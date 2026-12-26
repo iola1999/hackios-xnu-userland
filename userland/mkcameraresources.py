@@ -36,6 +36,9 @@ frames only, and the capture graph or photo coordinator fails when the resources
 - HEVCPreferred: AVCaptureDeviceCommonSettings.HEVCPreferred defaults Camera video recording to
   HEVC ('hvc1') on CPU software VCPHEVC, which cannot sustain real-time 1080p capture; setting
   it to False keeps Camera on H.264 ('avc1') so SM8750 Iris hardware encoding handles recording.
+- UsesQuantizationScalingMatrix_H264_Steep_16_48: AVH264Settings requests Apple AVE2's custom
+  steep quantization scaling matrix preset and scales bitrate tables for it; SM8750 Iris H.264
+  uses standard quantization matrices.
 """
 
 import argparse
@@ -63,6 +66,7 @@ ISP_FEATURES = (
     "IntelligentDistortionCorrectionSupported",
     "cinematicAudioCaptureSupported",
     "HEVCPreferred",
+    "UsesQuantizationScalingMatrix_H264_Steep_16_48",
 )
 OMITTED_KEYS = (
     "stillImageDepthDataType", "SupportedDepthDataFormats",

@@ -43,10 +43,28 @@ namespace {
 #ifdef ANNIBALE_OPENH264
 #define ANNIBALE_AVC_PROFILE_LEVEL kVTProfileLevel_H264_Baseline_AutoLevel
 #define ANNIBALE_AVC_PROFILE_IDC 66
+#define ANNIBALE_AVC_ENTROPY_MODE kVTH264EntropyMode_CAVLC
 #else
 #define ANNIBALE_AVC_PROFILE_LEVEL kVTProfileLevel_H264_High_AutoLevel
 #define ANNIBALE_AVC_PROFILE_IDC 100
+#define ANNIBALE_AVC_ENTROPY_MODE kVTH264EntropyMode_CABAC
 #endif
+
+/* Private 23G90 VideoToolbox keys populated by AVFCapture/BWVideoCompressorNode for avc1. */
+static CFStringRef const kKeyPriority = CFSTR("Priority");
+static CFStringRef const kKeyQuantizationScalingMatrixPreset = CFSTR("QuantizationScalingMatrixPreset");
+static CFStringRef const kKeyFrameRateTargetForAverageBitrate = CFSTR("FrameRateTargetForAverageBitrate");
+static CFStringRef const kKeyAverageNonDroppableFrameRate = CFSTR("AverageNonDroppableFrameRate");
+static CFStringRef const kKeyBaseLayerFrameRate = CFSTR("BaseLayerFrameRate");
+static CFStringRef const kKeyPerceptualQualityOptimization = CFSTR("PerceptualQualityOptimization");
+static CFStringRef const kKeyMinimizeMemoryUsage = CFSTR("MinimizeMemoryUsage");
+static CFStringRef const kKeyPrepareEncodedSampleBuffersForPaddedWrites =
+    CFSTR("PrepareEncodedSampleBuffersForPaddedWrites");
+static CFStringRef const kKeyRelaxAverageBitRateTarget = CFSTR("RelaxAverageBitRateTarget");
+static CFStringRef const kKeyTemporalNoiseReduction = CFSTR("EnableMCTF");
+static CFStringRef const kKeyMinAllowedFrameQP = CFSTR("MinAllowedFrameQP");
+static CFStringRef const kKeyMaxAllowedFrameQP = CFSTR("MaxAllowedFrameQP");
+static CFStringRef const kKeyFigThreadPriority = CFSTR("FigThreadPriority");
 
 struct Encoder {
     void *session;
@@ -61,9 +79,28 @@ struct Encoder {
     CMVideoDimensions size;
     CMVideoFormatDescriptionRef format;
     CFStringRef profile_level;
+    CFStringRef entropy_mode;
+    CFArrayRef data_rate_limits;
     double interval_duration;
+    double fps_target_for_avg_bitrate;
+    double avg_non_droppable_fps;
+    double base_layer_fps;
     int bitrate, fps, interval;
+    int priority;
+    int qsm_preset;
+    int max_frame_delay_count;
+    int min_frame_qp;
+    int max_frame_qp;
+    int fig_thread_priority;
     bool realtime;
+    bool prioritize_speed;
+    bool max_power_efficiency;
+    bool allow_open_gop;
+    bool perceptual_quality_opt;
+    bool minimize_memory;
+    bool padded_writes;
+    bool relax_avg_bitrate;
+    bool temporal_noise_reduction;
 };
 
 int clamp_double_to_int(double d, int lo, int hi)
@@ -161,6 +198,45 @@ bool accepted_profile_level(CFTypeRef value)
 #endif
 }
 
+bool accepted_entropy_mode(CFTypeRef value)
+{
+    if (!value || CFGetTypeID(value) != CFStringGetTypeID()) return false;
+    CFStringRef s = (CFStringRef)value;
+#ifdef ANNIBALE_OPENH264
+    return CFEqual(s, kVTH264EntropyMode_CAVLC);
+#else
+    return CFEqual(s, kVTH264EntropyMode_CABAC) || CFEqual(s, kVTH264EntropyMode_CAVLC);
+#endif
+}
+
+NSArray *supported_entropy_modes(void)
+{
+#ifdef ANNIBALE_OPENH264
+    return @[(id)kVTH264EntropyMode_CAVLC];
+#else
+    return @[(id)kVTH264EntropyMode_CABAC, (id)kVTH264EntropyMode_CAVLC];
+#endif
+}
+
+bool valid_data_rate_limits(CFTypeRef value)
+{
+    if (!value) return true;
+    if (CFGetTypeID(value) != CFArrayGetTypeID()) return false;
+    CFArrayRef arr = (CFArrayRef)value;
+    CFIndex n = CFArrayGetCount(arr);
+    if ((n & 1) != 0) return false;
+    for (CFIndex i = 0; i < n; i++) {
+        CFTypeRef item = CFArrayGetValueAtIndex(arr, i);
+        double d = 0.0;
+        if (!item || CFGetTypeID(item) != CFNumberGetTypeID() ||
+            !CFNumberGetValue((CFNumberRef)item, kCFNumberDoubleType, &d) ||
+            !isfinite(d) || d <= 0.0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 Encoder *storage(CFTypeRef object)
 {
     return static_cast<Encoder *>(CMBaseObjectGetDerivedStorage(object));
@@ -205,6 +281,14 @@ void finalize(CFTypeRef object)
     if (e->profile_level) {
         CFRelease(e->profile_level);
         e->profile_level = nullptr;
+    }
+    if (e->entropy_mode) {
+        CFRelease(e->entropy_mode);
+        e->entropy_mode = nullptr;
+    }
+    if (e->data_rate_limits) {
+        CFRelease(e->data_rate_limits);
+        e->data_rate_limits = nullptr;
     }
 }
 
@@ -433,6 +517,10 @@ OSStatus supported(CFTypeRef, CFDictionaryRef *out)
         NSDictionary *profile = @{(id)kVTPropertyTypeKey:(id)kVTPropertyType_Enumeration,
             (id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadWrite,
             (id)kVTPropertySupportedValueListKey:supported_profile_levels()};
+        NSDictionary *entropy = @{(id)kVTPropertyTypeKey:(id)kVTPropertyType_Enumeration,
+            (id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadWrite,
+            (id)kVTPropertySupportedValueListKey:supported_entropy_modes()};
+        NSDictionary *array = @{(id)kVTPropertyReadWriteStatusKey:(id)kVTPropertyReadWriteStatus_ReadWrite};
         *out = (CFDictionaryRef)[@{(id)kVTCompressionPropertyKey_AverageBitRate:number,
             (id)kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder:acceleration,
             (id)kVTCompressionPropertyKey_ExpectedFrameRate:number,
@@ -440,7 +528,26 @@ OSStatus supported(CFTypeRef, CFDictionaryRef *out)
             (id)kVTCompressionPropertyKey_MaxKeyFrameInterval:number,
             (id)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration:number,
             (id)kVTCompressionPropertyKey_RealTime:boolean,
-            (id)kVTCompressionPropertyKey_ProfileLevel:profile} copy];
+            (id)kVTCompressionPropertyKey_ProfileLevel:profile,
+            (id)kVTCompressionPropertyKey_H264EntropyMode:entropy,
+            (id)kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality:boolean,
+            (id)kVTCompressionPropertyKey_MaximizePowerEfficiency:boolean,
+            (id)kVTCompressionPropertyKey_AllowOpenGOP:boolean,
+            (id)kVTCompressionPropertyKey_MaxFrameDelayCount:number,
+            (id)kVTCompressionPropertyKey_DataRateLimits:array,
+            (id)kKeyPriority:number,
+            (id)kKeyQuantizationScalingMatrixPreset:number,
+            (id)kKeyFrameRateTargetForAverageBitrate:number,
+            (id)kKeyAverageNonDroppableFrameRate:number,
+            (id)kKeyBaseLayerFrameRate:number,
+            (id)kKeyPerceptualQualityOptimization:boolean,
+            (id)kKeyMinimizeMemoryUsage:boolean,
+            (id)kKeyPrepareEncodedSampleBuffersForPaddedWrites:boolean,
+            (id)kKeyRelaxAverageBitRateTarget:boolean,
+            (id)kKeyTemporalNoiseReduction:boolean,
+            (id)kKeyMinAllowedFrameQP:number,
+            (id)kKeyMaxAllowedFrameQP:number,
+            (id)kKeyFigThreadPriority:number} copy];
         return noErr;
     }
 }
@@ -461,8 +568,45 @@ OSStatus get(CFTypeRef object, CFStringRef key, CFAllocatorRef, CFTypeRef *out)
     else if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) *out = CFRetain(e->realtime ? kCFBooleanTrue : kCFBooleanFalse);
     else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel))
         *out = CFRetain(e->profile_level ? e->profile_level : ANNIBALE_AVC_PROFILE_LEVEL);
+    else if (CFEqual(key, kVTCompressionPropertyKey_H264EntropyMode))
+        *out = CFRetain(e->entropy_mode ? e->entropy_mode : ANNIBALE_AVC_ENTROPY_MODE);
+    else if (CFEqual(key, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality))
+        *out = CFRetain(e->prioritize_speed ? kCFBooleanTrue : kCFBooleanFalse);
+    else if (CFEqual(key, kVTCompressionPropertyKey_MaximizePowerEfficiency))
+        *out = CFRetain(e->max_power_efficiency ? kCFBooleanTrue : kCFBooleanFalse);
+    else if (CFEqual(key, kVTCompressionPropertyKey_AllowOpenGOP))
+        *out = CFRetain(e->allow_open_gop ? kCFBooleanTrue : kCFBooleanFalse);
+    else if (CFEqual(key, kVTCompressionPropertyKey_MaxFrameDelayCount))
+        *out = CFRetain(@(e->max_frame_delay_count));
+    else if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits))
+        *out = e->data_rate_limits ? CFRetain(e->data_rate_limits) : nullptr;
+    else if (CFEqual(key, kKeyPriority)) *out = CFRetain(@(e->priority));
+    else if (CFEqual(key, kKeyQuantizationScalingMatrixPreset)) *out = CFRetain(@(e->qsm_preset));
+    else if (CFEqual(key, kKeyFrameRateTargetForAverageBitrate)) *out = CFRetain(@(e->fps_target_for_avg_bitrate));
+    else if (CFEqual(key, kKeyAverageNonDroppableFrameRate)) *out = CFRetain(@(e->avg_non_droppable_fps));
+    else if (CFEqual(key, kKeyBaseLayerFrameRate)) *out = CFRetain(@(e->base_layer_fps));
+    else if (CFEqual(key, kKeyPerceptualQualityOptimization))
+        *out = CFRetain(e->perceptual_quality_opt ? kCFBooleanTrue : kCFBooleanFalse);
+    else if (CFEqual(key, kKeyMinimizeMemoryUsage))
+        *out = CFRetain(e->minimize_memory ? kCFBooleanTrue : kCFBooleanFalse);
+    else if (CFEqual(key, kKeyPrepareEncodedSampleBuffersForPaddedWrites))
+        *out = CFRetain(e->padded_writes ? kCFBooleanTrue : kCFBooleanFalse);
+    else if (CFEqual(key, kKeyRelaxAverageBitRateTarget))
+        *out = CFRetain(e->relax_avg_bitrate ? kCFBooleanTrue : kCFBooleanFalse);
+    else if (CFEqual(key, kKeyTemporalNoiseReduction))
+        *out = CFRetain(e->temporal_noise_reduction ? kCFBooleanTrue : kCFBooleanFalse);
+    else if (CFEqual(key, kKeyMinAllowedFrameQP)) *out = CFRetain(@(e->min_frame_qp));
+    else if (CFEqual(key, kKeyMaxAllowedFrameQP)) *out = CFRetain(@(e->max_frame_qp));
+    else if (CFEqual(key, kKeyFigThreadPriority)) *out = CFRetain(@(e->fig_thread_priority));
     else return kVTPropertyNotSupportedErr;
     return noErr;
+}
+
+OSStatus set_bool_prop(CFTypeRef value, bool *dst)
+{
+    if (!value || value == kCFBooleanFalse) { *dst = false; return noErr; }
+    if (value == kCFBooleanTrue) { *dst = true; return noErr; }
+    return kVTParameterErr;
 }
 
 OSStatus set(CFTypeRef object, CFStringRef key, CFTypeRef value)
@@ -470,11 +614,23 @@ OSStatus set(CFTypeRef object, CFStringRef key, CFTypeRef value)
     Encoder *e = storage(object);
     if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering))
         return (value == kCFBooleanFalse || value == kCFBooleanTrue) ? noErr : kVTParameterErr;
-    if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) {
-        if (!value || value == kCFBooleanFalse) { e->realtime = false; return noErr; }
-        if (value == kCFBooleanTrue) { e->realtime = true; return noErr; }
-        return kVTParameterErr;
-    }
+    if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) return set_bool_prop(value, &e->realtime);
+    if (CFEqual(key, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality))
+        return set_bool_prop(value, &e->prioritize_speed);
+    if (CFEqual(key, kVTCompressionPropertyKey_MaximizePowerEfficiency))
+        return set_bool_prop(value, &e->max_power_efficiency);
+    if (CFEqual(key, kVTCompressionPropertyKey_AllowOpenGOP))
+        return set_bool_prop(value, &e->allow_open_gop);
+    if (CFEqual(key, kKeyPerceptualQualityOptimization))
+        return set_bool_prop(value, &e->perceptual_quality_opt);
+    if (CFEqual(key, kKeyMinimizeMemoryUsage))
+        return set_bool_prop(value, &e->minimize_memory);
+    if (CFEqual(key, kKeyPrepareEncodedSampleBuffersForPaddedWrites))
+        return set_bool_prop(value, &e->padded_writes);
+    if (CFEqual(key, kKeyRelaxAverageBitRateTarget))
+        return set_bool_prop(value, &e->relax_avg_bitrate);
+    if (CFEqual(key, kKeyTemporalNoiseReduction))
+        return set_bool_prop(value, &e->temporal_noise_reduction);
     if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
         if (!accepted_profile_level(value)) return kVTParameterErr;
         CFStringRef next = (CFStringRef)CFRetain(value);
@@ -482,14 +638,86 @@ OSStatus set(CFTypeRef object, CFStringRef key, CFTypeRef value)
         e->profile_level = next;
         return noErr;
     }
+    if (CFEqual(key, kVTCompressionPropertyKey_H264EntropyMode)) {
+        if (!accepted_entropy_mode(value)) return kVTParameterErr;
+        CFStringRef next = (CFStringRef)CFRetain(value);
+        if (e->entropy_mode) CFRelease(e->entropy_mode);
+        e->entropy_mode = next;
+        return noErr;
+    }
+    if (CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
+        if (!valid_data_rate_limits(value)) return kVTParameterErr;
+        CFArrayRef next = value ? CFArrayCreateCopy(kCFAllocatorDefault, (CFArrayRef)value) : nullptr;
+        if (value && !next) return kVTAllocationFailedErr;
+        if (e->data_rate_limits) CFRelease(e->data_rate_limits);
+        e->data_rate_limits = next;
+        return noErr;
+    }
     bool is_bitrate = CFEqual(key, kVTCompressionPropertyKey_AverageBitRate);
     bool is_fps = CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate);
     bool is_interval = CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval);
     bool is_duration = CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration);
-    if (!is_bitrate && !is_fps && !is_interval && !is_duration) return kVTPropertyNotSupportedErr;
+    bool is_delay = CFEqual(key, kVTCompressionPropertyKey_MaxFrameDelayCount);
+    bool is_priority = CFEqual(key, kKeyPriority);
+    bool is_qsm = CFEqual(key, kKeyQuantizationScalingMatrixPreset);
+    bool is_fps_target = CFEqual(key, kKeyFrameRateTargetForAverageBitrate);
+    bool is_non_drop_fps = CFEqual(key, kKeyAverageNonDroppableFrameRate);
+    bool is_base_fps = CFEqual(key, kKeyBaseLayerFrameRate);
+    bool is_min_qp = CFEqual(key, kKeyMinAllowedFrameQP);
+    bool is_max_qp = CFEqual(key, kKeyMaxAllowedFrameQP);
+    bool is_thread_prio = CFEqual(key, kKeyFigThreadPriority);
+    if (!is_bitrate && !is_fps && !is_interval && !is_duration && !is_delay &&
+        !is_priority && !is_qsm && !is_fps_target && !is_non_drop_fps && !is_base_fps &&
+        !is_min_qp && !is_max_qp && !is_thread_prio)
+        return kVTPropertyNotSupportedErr;
     if (!value || CFGetTypeID(value) != CFNumberGetTypeID()) return kVTParameterErr;
     double d = 0.0;
     if (!CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &d) || !isfinite(d)) return kVTParameterErr;
+    if (is_min_qp) {
+        if (d < 0.0 || d > 100.0) return kVTParameterErr;
+        e->min_frame_qp = (int)llround(d);
+        return noErr;
+    }
+    if (is_max_qp) {
+        if (d < 0.0 || d > 100.0) return kVTParameterErr;
+        e->max_frame_qp = (int)llround(d);
+        return noErr;
+    }
+    if (is_thread_prio) {
+        if (d < 0.0 || d > 100.0) return kVTParameterErr;
+        e->fig_thread_priority = (int)llround(d);
+        return noErr;
+    }
+    if (is_delay) {
+        if (d < -1.0 || d > 1000.0) return kVTParameterErr;
+        e->max_frame_delay_count = (int)llround(d);
+        return noErr;
+    }
+    if (is_priority) {
+        if (d < 0.0 || d > 1000.0) return kVTParameterErr;
+        e->priority = (int)llround(d);
+        return noErr;
+    }
+    if (is_qsm) {
+        if (d < 0.0 || d > 1000.0) return kVTParameterErr;
+        e->qsm_preset = (int)llround(d);
+        return noErr;
+    }
+    if (is_fps_target) {
+        if (d <= 0.0) return kVTParameterErr;
+        e->fps_target_for_avg_bitrate = d;
+        return noErr;
+    }
+    if (is_non_drop_fps) {
+        if (d < 0.0) return kVTParameterErr;
+        e->avg_non_droppable_fps = d;
+        return noErr;
+    }
+    if (is_base_fps) {
+        if (d < 0.0) return kVTParameterErr;
+        e->base_layer_fps = d;
+        return noErr;
+    }
     if (is_bitrate) {
         if (d <= 0.0) return kVTParameterErr;
         int next = clamp_double_to_int(d, min_bitrate(), 50000000);
@@ -560,11 +788,30 @@ OSStatus create(CMVideoCodecType type, CFAllocatorRef allocator, CFTypeRef *out)
         e->fd = -1;
 #endif
         e->profile_level = (CFStringRef)CFRetain(ANNIBALE_AVC_PROFILE_LEVEL);
+        e->entropy_mode = (CFStringRef)CFRetain(ANNIBALE_AVC_ENTROPY_MODE);
+        e->data_rate_limits = nullptr;
         e->interval_duration = 0.0;
+        e->fps_target_for_avg_bitrate = 0.0;
+        e->avg_non_droppable_fps = 0.0;
+        e->base_layer_fps = 0.0;
         e->bitrate = 4000000;
         e->interval = 60;
         e->fps = 30;
+        e->priority = 0;
+        e->qsm_preset = 0;
+        e->max_frame_delay_count = 0;
+        e->min_frame_qp = 0;
+        e->max_frame_qp = 0;
+        e->fig_thread_priority = 0;
         e->realtime = false;
+        e->prioritize_speed = false;
+        e->max_power_efficiency = false;
+        e->allow_open_gop = false;
+        e->perceptual_quality_opt = false;
+        e->minimize_memory = false;
+        e->padded_writes = false;
+        e->relax_avg_bitrate = false;
+        e->temporal_noise_reduction = false;
     }
     return err;
 }

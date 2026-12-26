@@ -210,6 +210,29 @@ int main(void) {
         assert(sup[(id)kVTCompressionPropertyKey_MaxKeyFrameInterval] != nil);
         assert(sup[(id)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration] != nil);
         assert(sup[(id)kVTCompressionPropertyKey_RealTime] != nil);
+        assert(sup[(id)kVTCompressionPropertyKey_H264EntropyMode] != nil);
+        assert(sup[(id)kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality] != nil);
+        assert(sup[(id)kVTCompressionPropertyKey_MaximizePowerEfficiency] != nil);
+        assert(sup[(id)kVTCompressionPropertyKey_AllowOpenGOP] != nil);
+        assert(sup[(id)kVTCompressionPropertyKey_MaxFrameDelayCount] != nil);
+        assert(sup[(id)kVTCompressionPropertyKey_DataRateLimits] != nil);
+        assert(sup[@"Priority"] != nil);
+        assert(sup[@"QuantizationScalingMatrixPreset"] != nil);
+        assert(sup[@"FrameRateTargetForAverageBitrate"] != nil);
+        assert(sup[@"AverageNonDroppableFrameRate"] != nil);
+        assert(sup[@"BaseLayerFrameRate"] != nil);
+        assert(sup[@"PerceptualQualityOptimization"] != nil);
+        assert(sup[@"MinimizeMemoryUsage"] != nil);
+        assert(sup[@"PrepareEncodedSampleBuffersForPaddedWrites"] != nil);
+        assert(sup[@"RelaxAverageBitRateTarget"] != nil);
+        assert(sup[@"EnableMCTF"] != nil);
+        assert(sup[@"MinAllowedFrameQP"] != nil);
+        assert(sup[@"MaxAllowedFrameQP"] != nil);
+        assert(sup[@"FigThreadPriority"] != nil);
+        NSDictionary *entropyDesc = sup[(id)kVTCompressionPropertyKey_H264EntropyMode];
+        NSArray *entropyList = entropyDesc[(id)kVTPropertySupportedValueListKey];
+        assert([entropyList containsObject:(id)kVTH264EntropyMode_CABAC]);
+        assert([entropyList containsObject:(id)kVTH264EntropyMode_CAVLC]);
         NSDictionary *profDesc = sup[(id)kVTCompressionPropertyKey_ProfileLevel];
         NSArray *profList = profDesc[(id)kVTPropertySupportedValueListKey];
         assert([profList containsObject:(id)kVTProfileLevel_H264_Baseline_3_0]);
@@ -293,6 +316,86 @@ int main(void) {
         assert(set(obj, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, (__bridge CFTypeRef)@(0.0)) == noErr);
         assert(get_int_prop(obj, kVTCompressionPropertyKey_MaxKeyFrameInterval) == 60);
         assert(set(obj, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, (__bridge CFTypeRef)@(-0.5)) == kVTParameterErr);
+
+        /* 6b. 23G90 AVFCapture / BWVideoCompressorNode avc1 recording property replay */
+        assert(set(obj, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC) == noErr);
+        CFTypeRef ent = nullptr;
+        assert(get(obj, kVTCompressionPropertyKey_H264EntropyMode, kCFAllocatorDefault, &ent) == noErr &&
+               CFEqual(ent, kVTH264EntropyMode_CABAC));
+        CFRelease(ent);
+        assert(set(obj, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CAVLC) == noErr);
+        assert(set(obj, kVTCompressionPropertyKey_H264EntropyMode, CFSTR("Bogus")) == kVTParameterErr);
+        assert(set(obj, kVTCompressionPropertyKey_H264EntropyMode, nullptr) == kVTParameterErr);
+
+        CFStringRef boolKeys[] = {
+            kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+            kVTCompressionPropertyKey_MaximizePowerEfficiency,
+            kVTCompressionPropertyKey_AllowOpenGOP,
+            CFSTR("PerceptualQualityOptimization"),
+            CFSTR("MinimizeMemoryUsage"),
+            CFSTR("PrepareEncodedSampleBuffersForPaddedWrites"),
+            CFSTR("RelaxAverageBitRateTarget"),
+            CFSTR("EnableMCTF"),
+        };
+        for (size_t i = 0; i < sizeof(boolKeys) / sizeof(boolKeys[0]); i++) {
+            assert(set(obj, boolKeys[i], kCFBooleanTrue) == noErr);
+            CFTypeRef bv = nullptr;
+            assert(get(obj, boolKeys[i], kCFAllocatorDefault, &bv) == noErr && bv == kCFBooleanTrue);
+            CFRelease(bv);
+            assert(set(obj, boolKeys[i], nullptr) == noErr);
+            assert(get(obj, boolKeys[i], kCFAllocatorDefault, &bv) == noErr && bv == kCFBooleanFalse);
+            CFRelease(bv);
+            assert(set(obj, boolKeys[i], (__bridge CFTypeRef)@1) == kVTParameterErr);
+        }
+
+        assert(set(obj, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFTypeRef)@(-1)) == noErr);
+        assert(get_int_prop(obj, kVTCompressionPropertyKey_MaxFrameDelayCount) == -1);
+        assert(set(obj, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFTypeRef)@4) == noErr);
+        assert(get_int_prop(obj, kVTCompressionPropertyKey_MaxFrameDelayCount) == 4);
+        assert(set(obj, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFTypeRef)@(-2)) == kVTParameterErr);
+
+        assert(set(obj, CFSTR("Priority"), (__bridge CFTypeRef)@80) == noErr);
+        assert(get_int_prop(obj, CFSTR("Priority")) == 80);
+        assert(set(obj, CFSTR("Priority"), (__bridge CFTypeRef)@(-1)) == kVTParameterErr);
+        assert(set(obj, CFSTR("QuantizationScalingMatrixPreset"), (__bridge CFTypeRef)@3) == noErr);
+        assert(get_int_prop(obj, CFSTR("QuantizationScalingMatrixPreset")) == 3);
+        assert(set(obj, CFSTR("QuantizationScalingMatrixPreset"), (__bridge CFTypeRef)@1001) == kVTParameterErr);
+        assert(set(obj, CFSTR("FrameRateTargetForAverageBitrate"), (__bridge CFTypeRef)@(30.0)) == noErr);
+        assert(fabs(get_double_prop(obj, CFSTR("FrameRateTargetForAverageBitrate")) - 30.0) < 1e-6);
+        assert(set(obj, CFSTR("FrameRateTargetForAverageBitrate"), (__bridge CFTypeRef)@(0.0)) == kVTParameterErr);
+        assert(set(obj, CFSTR("AverageNonDroppableFrameRate"), (__bridge CFTypeRef)@(15.0)) == noErr);
+        assert(fabs(get_double_prop(obj, CFSTR("AverageNonDroppableFrameRate")) - 15.0) < 1e-6);
+        assert(set(obj, CFSTR("AverageNonDroppableFrameRate"), (__bridge CFTypeRef)@(-1.0)) == kVTParameterErr);
+        assert(set(obj, CFSTR("BaseLayerFrameRate"), (__bridge CFTypeRef)@(30.0)) == noErr);
+        assert(fabs(get_double_prop(obj, CFSTR("BaseLayerFrameRate")) - 30.0) < 1e-6);
+        assert(set(obj, CFSTR("BaseLayerFrameRate"), (__bridge CFTypeRef)@(-1.0)) == kVTParameterErr);
+        assert(set(obj, CFSTR("MinAllowedFrameQP"), (__bridge CFTypeRef)@12) == noErr);
+        assert(get_int_prop(obj, CFSTR("MinAllowedFrameQP")) == 12);
+        assert(set(obj, CFSTR("MinAllowedFrameQP"), (__bridge CFTypeRef)@(-1)) == kVTParameterErr);
+        assert(set(obj, CFSTR("MaxAllowedFrameQP"), (__bridge CFTypeRef)@42) == noErr);
+        assert(get_int_prop(obj, CFSTR("MaxAllowedFrameQP")) == 42);
+        assert(set(obj, CFSTR("MaxAllowedFrameQP"), (__bridge CFTypeRef)@101) == kVTParameterErr);
+        assert(set(obj, CFSTR("FigThreadPriority"), (__bridge CFTypeRef)@14) == noErr);
+        assert(get_int_prop(obj, CFSTR("FigThreadPriority")) == 14);
+        assert(set(obj, CFSTR("FigThreadPriority"), (__bridge CFTypeRef)@(-1)) == kVTParameterErr);
+
+        /* DataRateLimits: valid even-length positive pair, reject odd/zero/non-number, NULL reset */
+        NSArray *drl = @[@1500000, @1];
+        assert(set(obj, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFTypeRef)drl) == noErr);
+        CFTypeRef drlOut = nullptr;
+        assert(get(obj, kVTCompressionPropertyKey_DataRateLimits, kCFAllocatorDefault, &drlOut) == noErr);
+        assert(drlOut != nullptr && [(__bridge NSArray *)drlOut isEqualToArray:drl]);
+        CFRelease(drlOut);
+        assert(set(obj, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFTypeRef)@[@1500000]) == kVTParameterErr);
+        assert(set(obj, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFTypeRef)@[@0, @1]) == kVTParameterErr);
+        assert(set(obj, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFTypeRef)@[@"bad", @1]) == kVTParameterErr);
+        assert(set(obj, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFTypeRef)@123) == kVTParameterErr);
+        assert(set(obj, kVTCompressionPropertyKey_DataRateLimits, nullptr) == noErr);
+        drlOut = (CFTypeRef)0x1;
+        assert(get(obj, kVTCompressionPropertyKey_DataRateLimits, kCFAllocatorDefault, &drlOut) == noErr);
+        assert(drlOut == nullptr);
+        /* Leave a non-NULL DataRateLimits set before finalize() to verify ASan leak-free release. */
+        assert(set(obj, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFTypeRef)drl) == noErr);
 
         /* 7. Unknown property still returns kVTPropertyNotSupportedErr */
         assert(set(obj, CFSTR("BogusProperty"), (__bridge CFTypeRef)@1) == kVTPropertyNotSupportedErr);
