@@ -470,6 +470,7 @@ PY
 	cp com.annibale.demo.plist com.annibale.wifi.plist com.annibale.trollstore.plist com.annibale.orientd.plist root/LaunchDaemons/
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $IOS/rootfs.slt ] && VOLUME="--root-volume $IOS/rootfs.slt"
+	[ "${THERMALMONITORD:-0}" = "1" ] && IOS_JOBS="${IOS_JOBS:+$IOS_JOBS }com.apple.thermalmonitord"
 	[ -n "$IOS_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $VOLUME $IOS/rootfs root/LaunchDaemons $IOS_JOBS
 fi
 

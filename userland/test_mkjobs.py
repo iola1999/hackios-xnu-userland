@@ -366,6 +366,51 @@ class JobGenerationTest(unittest.TestCase):
             self.assertNotIn('RunAtLoad', other)
             self.assertNotIn('KeepAlive', other)
 
+    def test_thermalmonitord_default_blocked_and_optin_explicit_preserves_triggers(self):
+        """com.apple.thermalmonitord stays denied under --rest alone, and keeps stock triggers when explicitly named."""
+        script = Path(__file__).with_name('mkjobs.py')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'ios'
+            daemons = root / 'System/Library/LaunchDaemons'
+            daemons.mkdir(parents=True)
+            prog = root / 'usr/libexec/thermalmonitord'
+            prog.parent.mkdir(parents=True, exist_ok=True)
+            prog.touch()
+            (daemons / 'com.apple.thermalmonitord.plist').write_bytes(plistlib.dumps({
+                'Label': 'com.apple.thermalmonitord',
+                'ProgramArguments': ['/usr/libexec/thermalmonitord'],
+                'KeepAlive': {'SuccessfulExit': False},
+                'LaunchEvents': {
+                    'com.apple.notifyd.matching': {
+                        'com.apple.ManagedConfiguration.profileListChanged': {
+                            'Notification': 'com.apple.ManagedConfiguration.profileListChanged',
+                        },
+                    },
+                },
+                'MachServices': {
+                    'com.apple.thermalMonitor.siriEnabledNote': True,
+                    'com.apple.thermalmonitord.watchdog': True,
+                },
+            }))
+            dest_default = Path(directory) / 'default'
+            subprocess.run([sys.executable, str(script), '--rest', str(root), str(dest_default)],
+                           check=True, stdout=subprocess.DEVNULL)
+            self.assertFalse((dest_default / 'com.apple.thermalmonitord.plist').exists())
+
+            dest_optin = Path(directory) / 'optin'
+            subprocess.run([sys.executable, str(script), '--rest', str(root), str(dest_optin),
+                            'com.apple.thermalmonitord'],
+                           check=True, stdout=subprocess.DEVNULL)
+            tm = plistlib.loads((dest_optin / 'com.apple.thermalmonitord.plist').read_bytes())
+            self.assertEqual(tm.get('KeepAlive'), {'SuccessfulExit': False})
+            self.assertIn('com.apple.notifyd.matching', tm.get('LaunchEvents', {}))
+            self.assertEqual(set(tm.get('MachServices', {})), {
+                'com.apple.thermalMonitor.siriEnabledNote',
+                'com.apple.thermalmonitord.watchdog',
+            })
+            self.assertEqual(tm.get('StandardErrorPath'), '/dev/console')
+            self.assertEqual(tm.get('StandardOutPath'), '/dev/console')
+
 
 if __name__ == '__main__':
     unittest.main()
