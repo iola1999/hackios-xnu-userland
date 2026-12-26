@@ -89,10 +89,24 @@ struct kv_key_rule {
 
 /* Ordered longest-prefix-first where names share a prefix. */
 static const struct kv_key_rule k_sensitive_keys[] = {
+	KV_RULE("mac-address-bluetooth0", false, false),
+	KV_RULE("ioplatformserialnumber", false, false),
+	KV_RULE("mac-address-wifi0", false, false),
+	KV_RULE("mlb-serial-number", false, false),
+	KV_RULE("mlb_serial_number", false, false),
 	KV_RULE("ro.boot.serialno", false, false),
+	KV_RULE("unique-device-id", false, false),
+	KV_RULE("unique_device_id", false, false),
+	KV_RULE("mlbserialnumber", false, false),
+	KV_RULE("uniquedeviceid", false, false),
+	KV_RULE("unique-chip-id", false, false),
+	KV_RULE("unique_chip_id", false, false),
+	KV_RULE("ioplatformuuid", false, false),
 	KV_RULE("serial_number", false, false),
 	KV_RULE("serial-number", false, false),
 	KV_RULE("authorization", true, false),
+	KV_RULE("serialnumber", false, false),
+	KV_RULE("uniquechipid", false, false),
 	KV_RULE("network_name", true, false),
 	KV_RULE("access_token", false, false),
 	KV_RULE("ro.serialno", false, false),
@@ -114,6 +128,7 @@ static const struct kv_key_rule k_sensitive_keys[] = {
 	KV_RULE("password", true, false),
 	KV_RULE("serialno", false, false),
 	KV_RULE("wifi_mac", false, false),
+	KV_RULE("wifi-mac", false, false),
 	KV_RULE("hostname", false, false),
 	KV_RULE("api_key", false, false),
 	KV_RULE("api-key", false, false),
@@ -127,6 +142,7 @@ static const struct kv_key_rule k_sensitive_keys[] = {
 	KV_RULE("hwaddr", false, false),
 	KV_RULE("lladdr", false, false),
 	KV_RULE("bt_mac", false, false),
+	KV_RULE("bt-mac", false, false),
 	KV_RULE("apikey", false, false),
 	KV_RULE("secret", false, false),
 	KV_RULE("ipaddr", false, false),
@@ -260,6 +276,16 @@ match_sensitive_kv(const char *in, size_t len, size_t i,
 				continue;
 			}
 			if (in[p] == q) {
+				p++;
+				break;
+			}
+			p++;
+		}
+		val_end = p;
+	} else if (in[p] == '<') {
+		p++;
+		while (p < len && in[p] != '\n' && in[p] != '\r') {
+			if (in[p] == '>') {
 				p++;
 				break;
 			}

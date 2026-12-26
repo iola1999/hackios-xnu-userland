@@ -31,6 +31,13 @@
 #include <unistd.h>
 #include <zlib.h>
 
+#ifdef BBFW_HAS_IOKIT
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#endif
+
+#include "bbfw_apticket.h"
+
 #define RESERVE         (256ull << 20)  /* free space the data volume keeps after the images */
 #define CHUNK           (1u << 20)
 
@@ -243,6 +250,153 @@ elapsed_ms(const struct timeval *since)
 	return (now.tv_sec - since->tv_sec) * 1000 + (now.tv_usec - since->tv_usec) / 1000;
 }
 
+#ifdef BBFW_HAS_IOKIT
+static int
+read_dt_chosen_uint(io_registry_entry_t chosen, CFStringRef key, uint64_t *out)
+{
+	CFTypeRef prop = IORegistryEntryCreateCFProperty(chosen, key, kCFAllocatorDefault, 0);
+	int ok = 0;
+
+	if (prop == NULL) {
+		return 0;
+	}
+	if (CFGetTypeID(prop) == CFDataGetTypeID()) {
+		CFIndex len = CFDataGetLength((CFDataRef)prop);
+		if (len == 4 || len == 8) {
+			uint8_t raw[8] = { 0 };
+			CFDataGetBytes((CFDataRef)prop, CFRangeMake(0, len), raw);
+			uint64_t val = 0;
+			for (CFIndex i = 0; i < len; i++) {
+				val |= ((uint64_t)raw[i]) << (8 * i);
+			}
+			*out = val;
+			ok = 1;
+		}
+	} else if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+		int64_t signed_val = 0;
+		if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt64Type, &signed_val)) {
+			*out = (uint64_t)signed_val;
+			ok = 1;
+		}
+	}
+	CFRelease(prop);
+	return ok;
+}
+#endif
+
+/*
+ * Keep <parent_of_DIR>/apticket.der (e.g. /private/var/annibale/baseband/apticket.der) synced
+ * with the live IODeviceTree:/chosen/{chip-id,board-id,unique-chip-id} identity. Skips writing
+ * when the on-disk regular file is already byte-identical; never logs the ECID value.
+ */
+static int
+sync_apticket(const char *images_dir)
+{
+	char parent[1024], path[1024], partial[1024];
+	size_t len = strlen(images_dir);
+
+	while (len > 1u && images_dir[len - 1u] == '/') {
+		len--;
+	}
+	size_t slash = len;
+	while (slash > 0u && images_dir[slash - 1u] != '/') {
+		slash--;
+	}
+	if (slash == 0u) {
+		strcpy(parent, ".");
+	} else if (slash == 1u) {
+		strcpy(parent, "/");
+	} else {
+		size_t plen = slash - 1u;
+		if (plen >= sizeof(parent)) {
+			printf("bbfw: apticket.der: parent path too long\n");
+			return 0;
+		}
+		memcpy(parent, images_dir, plen);
+		parent[plen] = '\0';
+	}
+	if (!make_dir(parent)) {
+		printf("bbfw: apticket.der: %s: %s\n", parent, strerror(errno));
+		return 0;
+	}
+	int n1 = snprintf(path, sizeof(path), "%s%sapticket.der",
+	    parent, strcmp(parent, "/") == 0 ? "" : "/");
+	int n2 = snprintf(partial, sizeof(partial), "%s%s.apticket.der.partial",
+	    parent, strcmp(parent, "/") == 0 ? "" : "/");
+	if (n1 < 0 || (size_t)n1 >= sizeof(path) || n2 < 0 || (size_t)n2 >= sizeof(partial)) {
+		printf("bbfw: apticket.der: path too long\n");
+		return 0;
+	}
+
+	uint32_t chip_id = BBFW_DEFAULT_AP_CHIP_ID;
+	uint32_t board_id = BBFW_DEFAULT_AP_BOARD_ID;
+	uint64_t ecid = BBFW_DEFAULT_AP_ECID;
+#ifdef BBFW_HAS_IOKIT
+	io_registry_entry_t chosen = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/chosen");
+	if (chosen != IO_OBJECT_NULL) {
+		uint64_t val = 0;
+		if (read_dt_chosen_uint(chosen, CFSTR("chip-id"), &val)) {
+			chip_id = (uint32_t)val;
+		}
+		if (read_dt_chosen_uint(chosen, CFSTR("board-id"), &val)) {
+			board_id = (uint32_t)val;
+		}
+		if (read_dt_chosen_uint(chosen, CFSTR("unique-chip-id"), &val) && val != 0u) {
+			ecid = val;
+		}
+		IOObjectRelease(chosen);
+	}
+#endif
+
+	uint8_t ticket[BBFW_APTICKET_MAX_SIZE];
+	size_t ticket_len = bbfw_build_apticket_der(chip_id, board_id, ecid, ticket, sizeof(ticket));
+	if (ticket_len == 0u) {
+		printf("bbfw: apticket.der: encode failed\n");
+		return 0;
+	}
+
+	int cur = open(path, O_RDONLY | O_NOFOLLOW);
+	if (cur >= 0) {
+		struct stat st;
+		uint8_t existing[BBFW_APTICKET_MAX_SIZE];
+		ssize_t got = (fstat(cur, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG &&
+		    st.st_size == (off_t)ticket_len) ? read(cur, existing, ticket_len) : -1;
+		close(cur);
+		if (got == (ssize_t)ticket_len && memcmp(existing, ticket, ticket_len) == 0) {
+			return 1;
+		}
+	}
+
+	int out = open(partial, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+	if (out < 0) {
+		printf("bbfw: apticket.der: %s\n", strerror(errno));
+		return 0;
+	}
+	int wrote = write_all(out, ticket, ticket_len) &&
+	    fchmod(out, 0644) == 0 &&
+	    (fcntl(out, F_FULLFSYNC) == 0 || fsync(out) == 0);
+	int saved_err = errno;
+	(void)fchown(out, 0, 0);
+	close(out);
+	if (!wrote || rename(partial, path) != 0) {
+		if (wrote) {
+			saved_err = errno;
+		}
+		unlink(partial);
+		printf("bbfw: apticket.der: %s\n", strerror(saved_err));
+		return 0;
+	}
+	int dfd = open(parent, O_RDONLY);
+	if (dfd >= 0) {
+		if (fcntl(dfd, F_FULLFSYNC) != 0) {
+			fsync(dfd);
+		}
+		close(dfd);
+	}
+	printf("bbfw: apticket.der synced (%zu bytes)\n", ticket_len);
+	return 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -328,6 +482,9 @@ main(int argc, char **argv)
 	}
 	printf("bbfw: %s: %u images in %s, %u already in place, %u written (%llu bytes) in %ld ms\n", name, total,
 	    argv[2], total - missing, written, (unsigned long long)written_bytes, elapsed_ms(&start));
+	if (ok && total > 0 && !sync_apticket(argv[2])) {
+		ok = 0;
+	}
 	free(cd);
 	close(zip);
 	return ok && total > 0 ? 0 : 1;

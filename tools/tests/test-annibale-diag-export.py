@@ -74,6 +74,10 @@ test_sanitizer_adversarial(void)
 	    "http: https://alice:SuperSecret99@proxy.internal.example/api Authorization: Bearer tok_live_abc123XYZ\n"
 	    "hdr: Cookie: session=deadbeef9988; token=ghp_fakeSecretToken42 x-auth-token: xt_999888\n"
 	    "dotted: hw.serial=HW_SN_12345 wifi.ssid=My Dotted Net, device.imei=356938035643809 build-mac=ok\n"
+	    "ioreg: \"IOPlatformSerialNumber\" = \"K90DERIV99\" \"IOPlatformUUID\" = \"11223344-5566-7788-99AA-BBCCDDEEFF00\"\n"
+	    "dt: \"mlb-serial-number\" = <4d4c4258 31323334> \"unique-chip-id\" = <0100304e 4e410000>\n"
+	    "dtmac: \"mac-address-wifi0\" = <02ab12cd 34ef> \"mac-address-bluetooth0\" = <02de56fa 78bc>\n"
+	    "mg: UniqueDeviceID=00008150-001A2B3C4D5E6F70 UniqueChipID=0x001a2b3c4d5e6f70 SerialNumber=Q8R7T6V5W4 MLBSerialNumber=M9N8P7Q6R5S4T3V2W\n"
 	    "paths: /Users/alice/Documents/keys.txt /home/bob/.ssh/id_ed25519 /Volumes/BackupNAS/dump.bin C:\\Users\\bob\\notes.txt\n"
 	    "ctl: bad\x01\x02" "byte\r\n";
 
@@ -105,6 +109,20 @@ test_sanitizer_adversarial(void)
 	assert_not_contains(out, "xt_999888");
 	assert_not_contains(out, "HW_SN_12345");
 	assert_not_contains(out, "My Dotted Net");
+	assert_not_contains(out, "K90DERIV99");
+	assert_not_contains(out, "11223344-5566-7788-99AA-BBCCDDEEFF00");
+	assert_not_contains(out, "4d4c4258");
+	assert_not_contains(out, "31323334");
+	assert_not_contains(out, "0100304e");
+	assert_not_contains(out, "4e410000");
+	assert_not_contains(out, "02ab12cd");
+	assert_not_contains(out, "34ef");
+	assert_not_contains(out, "02de56fa");
+	assert_not_contains(out, "78bc");
+	assert_not_contains(out, "00008150-001A2B3C4D5E6F70");
+	assert_not_contains(out, "0x001a2b3c4d5e6f70");
+	assert_not_contains(out, "Q8R7T6V5W4");
+	assert_not_contains(out, "M9N8P7Q6R5S4T3V2W");
 	assert_not_contains(out, "/Users/alice");
 	assert_not_contains(out, "/home/bob");
 	assert_not_contains(out, "/Volumes/BackupNAS");

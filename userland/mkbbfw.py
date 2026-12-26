@@ -107,10 +107,10 @@ def named(name, value):
     return der(private_tag(name), der(b"\x30", ia5(name) + value))
 
 
-def apticket():
+def apticket(chip_id=AP_CHIP_ID, board_id=AP_BOARD_ID, ecid=AP_ECID):
     """An unsigned IM4M: MANB holding MANP with the loader's chip, board and ECID."""
     props = b"".join(named(n, integer(v)) for n, v in
-                     (("BORD", AP_BOARD_ID), ("CEPO", 0), ("CHIP", AP_CHIP_ID), ("ECID", AP_ECID), ("SDOM", 1)))
+                     (("BORD", board_id), ("CEPO", 0), ("CHIP", chip_id), ("ECID", ecid), ("SDOM", 1)))
     manifest = named("MANB", der(b"\x31", named("MANP", der(b"\x31", props))))
     return der(b"\x30", ia5("IM4M") + integer(0) + der(b"\x31", manifest) + der(b"\x04", b"") + der(b"\x30", b""))
 
@@ -152,7 +152,12 @@ def main(argv):
         dest.mkdir(parents=True, exist_ok=True)
         ticket = dest.parents[len(Path(FOLDER).parts) - 1] / APTICKET
         ticket.parent.mkdir(parents=True, exist_ok=True)
-        ticket.write_bytes(apticket())
+        if ticket.is_symlink() or ticket.exists():
+            ticket.unlink()
+        if copy:
+            ticket.write_bytes(apticket())
+        else:
+            os.symlink(str(Path(options.get("--link", TARGET)).parent / "apticket.der"), ticket)
         for name in [*PLISTS, *images]:
             entry = dest / name
             if entry.is_symlink() or entry.exists():
