@@ -10,6 +10,7 @@
 #import <IOKit/IOKitLib.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <notify.h>
@@ -32,6 +33,31 @@
 
 #define BKDM1_FP_DIR                "/private/var/annibale/fingerprint"
 #define BKDM1_PROTECTED_CFG_PLIST   "/private/var/annibale/fingerprint/protected_config.plist"
+
+/* The 23G90 aks_get_device_state output is 66 bytes. Its prefix carries
+ * the same flags as get_lock_state and the remaining passcode delay. */
+struct bkdm1_device_state {
+	uint32_t flags;
+	uint32_t lockState;
+	uint64_t backoff;
+	uint8_t rest[50];
+} __attribute__((packed));
+
+static bool
+bkdm1_read_device_state(struct bkdm1_device_state *state)
+{
+	typedef int (*ReadState)(int32_t, struct bkdm1_device_state *);
+	static dispatch_once_t once;
+	static ReadState readState;
+	dispatch_once(&once, ^{
+		void *image = dlopen("/System/Library/PrivateFrameworks/AppleKeyStore.framework/AppleKeyStore",
+		    RTLD_LAZY | RTLD_LOCAL);
+		if (image) {
+			readState = (ReadState)dlsym(image, "aks_get_device_state");
+		}
+	});
+	return readState && readState(0, state) == 0;
+}
 
 static uint32_t
 bkdm1_query_aks_flags(bool *out_ok)
@@ -65,31 +91,14 @@ bkdm1_query_aks_flags(bool *out_ok)
 	return (uint32_t)out_scalar;
 }
 
-static bool
-bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
-{
-	if (blob == nil || blob.length < sizeof(struct bkdm1_sep_ident)) {
-		return true;
-	}
-	const uint8_t *bytes = (const uint8_t *)blob.bytes;
-	size_t count = blob.length / sizeof(struct bkdm1_sep_ident);
-	for (size_t i = 0; i < count; i++) {
-		struct bkdm1_sep_ident rec;
-		memcpy(&rec, bytes + i * sizeof(rec), sizeof(rec));
-		if ((rec.uid == uid || rec.uid == 0xffffffffu) &&
-		    memcmp(rec.uuid, uuid, 16) == 0) {
-			return true;
-		}
-	}
-	return false;
-}
-
 @interface BiometricKitXPCServerMesa : BiometricKitXPCServer {
 	int _devFd;
 	dispatch_queue_t _hwQueue;
 	pthread_mutex_t _alignLock;
 	uint8_t _alignBuf[BKDM1_ALIGNMENT_BYTES];
 	_Atomic uint64_t _activeSeq;
+	__weak BiometricOperation *_currentOp;
+	__weak BiometricMatchOperation *_extendEnrollOp;
 	uint32_t _bioFailCount;
 	BOOL _bioLockedOut;
 	int _lockNotifyToken;
@@ -104,141 +113,23 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 	int _sysLoginEnabled;
 	int _sysUnlockLifetime;
 	NSUUID *_catacombUUID;
+	uint32_t _userCatalogFlags;
+	BOOL _loadingUserCatalog;
+	int _catalogStartupError;
+#if BKDM1_TRACE
+	NSUUID *_lastPublishedUUID;
+#endif
 	struct bkdm1_last_match_event _lastMatch;
 }
 - (instancetype)initWithDeviceFD:(int)fd;
 - (void)shutdown;
+- (int)performGetIdentitiesListCommand:(uint32_t)uid outBuffer:(NSMutableData *)buf;
 @end
 
 @implementation BiometricKitXPCServerMesa
 
-- (void)loadPersistedConfig
-{
-	_userUnlockEnabled = 1;
-	_userIdentEnabled = 1;
-	_userLoginEnabled = 1;
-	_userApplePayEnabled = 1;
-	_sysBiometryEnabled = 1;
-	_sysUnlockEnabled = 1;
-	_sysIdentEnabled = 1;
-	_sysLoginEnabled = 1;
-	_sysUnlockLifetime = 30;
-	_catacombUUID = [NSUUID UUID];
-
-	NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:@BKDM1_PROTECTED_CFG_PLIST];
-	if (![dict isKindOfClass:[NSDictionary class]]) {
-		return;
-	}
-	NSNumber *v;
-	if ((v = dict[@"userUnlock"]) != nil) _userUnlockEnabled = v.intValue;
-	if ((v = dict[@"userIdent"]) != nil) _userIdentEnabled = v.intValue;
-	if ((v = dict[@"userLogin"]) != nil) _userLoginEnabled = v.intValue;
-	if ((v = dict[@"userPay"]) != nil) _userApplePayEnabled = v.intValue;
-	if ((v = dict[@"sysBio"]) != nil) _sysBiometryEnabled = v.intValue;
-	if ((v = dict[@"sysUnlock"]) != nil) _sysUnlockEnabled = v.intValue;
-	if ((v = dict[@"sysIdent"]) != nil) _sysIdentEnabled = v.intValue;
-	if ((v = dict[@"sysLogin"]) != nil) _sysLoginEnabled = v.intValue;
-	if ((v = dict[@"sysLifetime"]) != nil) _sysUnlockLifetime = v.intValue;
-	NSString *uuidStr = dict[@"catacombUUID"];
-	if ([uuidStr isKindOfClass:[NSString class]]) {
-		NSUUID *u = [[NSUUID alloc] initWithUUIDString:uuidStr];
-		if (u != nil) {
-			_catacombUUID = u;
-		}
-	}
-}
-
-- (void)savePersistedConfig
-{
-	NSDictionary *dict = @{
-		@"userUnlock": @(_userUnlockEnabled),
-		@"userIdent": @(_userIdentEnabled),
-		@"userLogin": @(_userLoginEnabled),
-		@"userPay": @(_userApplePayEnabled),
-		@"sysBio": @(_sysBiometryEnabled),
-		@"sysUnlock": @(_sysUnlockEnabled),
-		@"sysIdent": @(_sysIdentEnabled),
-		@"sysLogin": @(_sysLoginEnabled),
-		@"sysLifetime": @(_sysUnlockLifetime),
-		@"catacombUUID": _catacombUUID.UUIDString ?: @"",
-	};
-	[dict writeToFile:@BKDM1_PROTECTED_CFG_PLIST atomically:YES];
-	chmod(BKDM1_PROTECTED_CFG_PLIST, 0600);
-}
-
-- (void)syncIdentitiesFromKernel
-{
-	struct annibale_fp_list list;
-	memset(&list, 0, sizeof(list));
-	if (ioctl(_devFd, ANNIBALE_FP_IOC_LIST, &list) != 0) {
-		return;
-	}
-	BOOL addedAny = NO;
-	for (uint32_t i = 0; i < list.count && i < ANNIBALE_FP_MAX_IDENTITIES; i++) {
-		const struct annibale_fp_identity_rec *rec = &list.items[i];
-		NSUUID *u = [[NSUUID alloc] initWithUUIDBytes:rec->uuid];
-		if (u == nil) {
-			continue;
-		}
-		BiometricKitIdentity *existing = [self getIdentityObjectByUserID:rec->uid UUID:u];
-		if (existing != nil) {
-			continue;
-		}
-		BiometricKitIdentity *ident = [BiometricKitIdentity biometricKitIdentity];
-		if (ident == nil) {
-			ident = [[BiometricKitIdentity alloc] init];
-		}
-		ident.uuid = u;
-		ident.userID = rec->uid;
-		ident.type = 1;
-		ident.attribute = 0;
-		ident.entity = (int)rec->slot_id;
-		NSString *nm = rec->name[0] ? [NSString stringWithUTF8String:rec->name] : nil;
-		if (nm.length == 0) {
-			nm = [NSString stringWithFormat:@"Finger %u", rec->slot_id];
-		}
-		ident.name = nm;
-		ident.creationTime = [NSDate date];
-		[self addIdentityObject:ident];
-		addedAny = YES;
-	}
-	if (list.count > 0 || [self identitiesCount] > 0) {
-		[self setTemplatesAtBoot:YES];
-	}
-	if (addedAny) {
-		[self updatePropertiesOfIdentities];
-		[self saveCatacomb];
-	}
-	[self setCatacombFileAccessed:YES];
-}
-
-- (void)registerKeybagNotifications
-{
-	_lockNotifyToken = -1;
-	_passcodeNotifyToken = -1;
-	dispatch_queue_t q = [self cmdDispatchQueue] ?: dispatch_get_main_queue();
-	__unsafe_unretained BiometricKitXPCServerMesa *weakSelf = self;
-
-	notify_register_dispatch("com.apple.mobile.keybagd.lock_status", &_lockNotifyToken, q, ^(int tok) {
-		(void)tok;
-		bool ok = false;
-		uint32_t flags = bkdm1_query_aks_flags(&ok);
-		if (ok && (flags & kAKSFlagLocked) == 0) {
-			weakSelf->_bioFailCount = 0;
-			if (weakSelf->_bioLockedOut) {
-				weakSelf->_bioLockedOut = NO;
-				[weakSelf postGeneralLockoutStateNotification];
-			}
-		}
-	});
-	notify_register_dispatch("com.apple.managedconfiguration.passcodechanged", &_passcodeNotifyToken, q, ^(int tok) {
-		(void)tok;
-		weakSelf->_bioFailCount = 0;
-		weakSelf->_bioLockedOut = NO;
-		(void)ioctl(weakSelf->_devFd, ANNIBALE_FP_IOC_DROP_UNLOCK);
-		[weakSelf postGeneralLockoutStateNotification];
-	});
-}
+#include "bkdm1_trace.inc"
+#include "bkdm1_catacomb.inc"
 
 - (instancetype)initWithDeviceFD:(int)fd
 {
@@ -251,7 +142,16 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 
 	self = [super init];
 	if (self != nil) {
-		[self syncIdentitiesFromKernel];
+		/* The sole module failing initialization makes biometrickitd abort.
+		 * Keep the listener alive to report the actual catalog error. */
+		_catalogStartupError = [self prepareMesaCatalog];
+		if (_catalogStartupError) {
+			BK_TRACE("server.catalog.failed rc=%#x", _catalogStartupError);
+			os_log_error(__osLog, "BKDM1: catalog initialization failed rc=%#x", _catalogStartupError);
+			[super clearTemplateListForUser:[self currentAccountUserID]];
+		} else {
+			BK_TRACE("server.ready identities=%llu", (unsigned long long)[self identitiesCount]);
+		}
 		[self registerKeybagNotifications];
 	}
 	return self;
@@ -259,7 +159,11 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 
 - (void)shutdown
 {
+	BK_TRACE("server.shutdown");
 	atomic_fetch_add(&_activeSeq, 1);
+	_currentOp = nil;
+	_extendEnrollOp = nil;
+	bkdm1_post_fod_hud(kAnnibaleFODHudHidden);
 	if (_lockNotifyToken != -1) {
 		notify_cancel(_lockNotifyToken);
 		_lockNotifyToken = -1;
@@ -275,10 +179,73 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 	}
 }
 
+/*
+ * BiometricKitXPCServer queries UMUserManager on operations without an explicit
+ * BKFilterUserID (Phase 2 BKExtendEnrollTouchIDOperation, lockscreen match, and
+ * LAContext match). On single-user iOS (mobile = 501), UMUserManager inside a
+ * root daemon otherwise resolves to uid 0 and fails identitiesOfUser:0 (0x105).
+ */
+- (uint32_t)currentAccountUserID
+{
+	return 501u;
+}
+
+- (BOOL)hasMultipleUserAccounts
+{
+	return NO;
+}
+
+- (int)initMatchOperation:(BiometricMatchOperation *)op
+                   filter:(NSDictionary *)filter
+                  options:(NSDictionary *)options
+                   client:(id)client
+{
+	BiometricKitIdentity *filterIdent = nil;
+	id rawIdent = filter[@"BKFilterIdentity"];
+	if ([rawIdent isKindOfClass:[BiometricKitIdentity class]]) {
+		filterIdent = (BiometricKitIdentity *)rawIdent;
+	} else if ([rawIdent isKindOfClass:[NSArray class]]) {
+		id first = [(NSArray *)rawIdent firstObject];
+		if ([first isKindOfClass:[BiometricKitIdentity class]]) {
+			filterIdent = (BiometricKitIdentity *)first;
+		}
+	}
+
+	NSNumber *extend = options[@"BKOptionMatchForExtendEnrollment"];
+	BOOL isExtend = filterIdent != nil && [extend isKindOfClass:[NSNumber class]] && extend.boolValue;
+
+	NSMutableDictionary *normFilter = filter ? [filter mutableCopy] : [NSMutableDictionary dictionary];
+	if (normFilter[@"BKFilterUserID"] == nil) {
+		uint32_t uid = (filterIdent != nil && filterIdent.userID != 0) ? filterIdent.userID : 501u;
+		normFilter[@"BKFilterUserID"] = @(uid);
+	}
+
+	NSMutableDictionary *normOpts = options ? [options mutableCopy] : [NSMutableDictionary dictionary];
+	if (filterIdent != nil && normOpts[@"BKOptionMatchSelectedIdentities"] == nil) {
+		normOpts[@"BKOptionMatchSelectedIdentities"] = @[filterIdent];
+	}
+	BK_TRACE("match.init inferredExtend=%d hasIdentity=%d extendKey=%d userKey=%d", isExtend,
+	    filterIdent != nil, options[@"BKOptionMatchForExtendEnrollment"] != nil, filter[@"BKFilterUserID"] != nil);
+	int rc = [super initMatchOperation:op filter:normFilter options:normOpts client:client];
+	BK_TRACE("match.init.result rc=%#x", rc);
+	if (rc != 0) {
+		os_log_error(__osLog, "BKDM1: initMatchOperation failed rc=0x%x extend=%d", rc, (int)isExtend);
+		return rc;
+	}
+	if (isExtend && !op.forUnlock && !op.forCredentialSet) {
+		op.stopOnSuccess = NO;
+		_extendEnrollOp = op;
+	}
+	return 0;
+}
+
 - (BOOL)getEnabledForUnlock
 {
 	bool ok = false;
 	uint32_t flags = bkdm1_query_aks_flags(&ok);
+	BK_TRACE("unlock.config query=%d locked=%d firstUnlockDone=%d threshold=%d user=%d system=%d biometry=%d",
+	    ok, !!(flags & kAKSFlagLocked), !!(flags & kAKSFlagBeenUnlocked), !!(flags & kAKSFlagThreshold),
+	    _userUnlockEnabled, _sysUnlockEnabled, _sysBiometryEnabled);
 	if (ok && (flags & kAKSFlagNoPin) != 0) {
 		return NO;
 	}
@@ -287,6 +254,9 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 
 - (int)performGetDeviceHardwareStateCommand:(uint32_t *)outState
 {
+	if (_catalogStartupError) {
+		return _catalogStartupError;
+	}
 	if (outState != NULL) {
 		*outState = 2u; /* 2 = healthy sensor hardware (verified against libBKDM2 0x2a222cb60) */
 	}
@@ -295,25 +265,18 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 
 - (int)performGetSKSLockStateCommand:(uint32_t)uid outState:(uint32_t *)outState
 {
-	(void)uid;
-	uint32_t state = kBKLockoutNone;
-	bool ok = false;
-	uint32_t flags = bkdm1_query_aks_flags(&ok);
-	if (ok) {
-		if ((flags & kAKSFlagLocked) == 0) {
-			_bioFailCount = 0;
-			_bioLockedOut = NO;
-		}
-		if ((flags & kAKSFlagNoPin) == 0 && (flags & kAKSFlagBeenUnlocked) == 0) {
-			state |= kBKLockoutBeforeFirstUnlock;
-		}
-		if ((flags & kAKSFlagThreshold) != 0) {
-			state |= kBKLockoutBioLockout;
-		}
+	struct bkdm1_device_state info = { 0 };
+	bool ok = bkdm1_read_device_state(&info);
+	uint32_t flags = info.flags;
+	if (ok && (flags & kAKSFlagLocked) == 0 && (flags & kAKSFlagBeenUnlocked) != 0) {
+		_bioFailCount = 0;
+		_bioLockedOut = NO;
 	}
-	if (_bioLockedOut) {
-		state |= kBKLockoutBioLockout;
-	}
+	bool enabled = _userUnlockEnabled && _sysUnlockEnabled && _sysBiometryEnabled;
+	uint32_t state = bkdm1_session_state(ok, flags, info.backoff, _bioLockedOut, enabled);
+	BK_TRACE("lock.state query=%d locked=%d firstUnlockDone=%d threshold=%d delayed=%d enabled=%d lockout=%#x",
+	    ok, !!(flags & kAKSFlagLocked), !!(flags & kAKSFlagBeenUnlocked), !!(flags & kAKSFlagThreshold),
+	    info.backoff != 0, enabled, state);
 	if (outState != NULL) {
 		*outState = state;
 	}
@@ -330,6 +293,9 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 
 - (int)performGetFreeIdentityCountCommand:(uint32_t)uid outCount:(uint32_t *)outCount
 {
+	if (_catalogStartupError) {
+		return _catalogStartupError;
+	}
 	struct annibale_fp_list list;
 	memset(&list, 0, sizeof(list));
 	uint32_t used = 0;
@@ -340,7 +306,7 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 			}
 		}
 	} else {
-		used = (uint32_t)[[self identitiesOfUser:uid] count];
+		return errno ?: EIO;
 	}
 	if (outCount != NULL) {
 		*outCount = used < ANNIBALE_FP_MAX_IDENTITIES ? (ANNIBALE_FP_MAX_IDENTITIES - used) : 0u;
@@ -357,10 +323,11 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 - (int)performGetTemplatesValidityCommand:(uint32_t)uid isValid:(BOOL *)outValid
 {
 	(void)uid;
+	int rc = [self verifyMesaCatalog];
 	if (outValid != NULL) {
-		*outValid = YES;
+		*outValid = rc == 0;
 	}
-	return 0;
+	return rc;
 }
 
 - (int)performIsXARTAvailableCommand:(BOOL *)outAvail
@@ -392,6 +359,9 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 		return EINVAL;
 	}
 	[buf setLength:0];
+	if (_catalogStartupError) {
+		return _catalogStartupError;
+	}
 	struct annibale_fp_list list;
 	memset(&list, 0, sizeof(list));
 	if (ioctl(_devFd, ANNIBALE_FP_IOC_LIST, &list) != 0) {
@@ -411,7 +381,27 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 
 - (int)performGetIdentityRecordsCommand:(NSMutableData *)buf
 {
-	return [self performGetIdentitiesListCommand:0xffffffffu outBuffer:buf];
+	if (buf == nil) {
+		return EINVAL;
+	}
+	[buf setLength:0];
+	if (_catalogStartupError) {
+		return _catalogStartupError;
+	}
+	struct annibale_fp_list list;
+	memset(&list, 0, sizeof(list));
+	if (ioctl(_devFd, ANNIBALE_FP_IOC_LIST, &list) != 0) {
+		return errno ? errno : EIO;
+	}
+	for (uint32_t i = 0; i < list.count && i < ANNIBALE_FP_MAX_IDENTITIES; i++) {
+		struct bkdm1_identity_record rec;
+		memset(&rec, 0, sizeof(rec));
+		rec.ident.uid = list.items[i].uid;
+		memcpy(rec.ident.uuid, list.items[i].uuid, 16);
+		rec.flags = 1u;
+		[buf appendBytes:&rec length:sizeof(rec)];
+	}
+	return 0;
 }
 
 - (int)performGetBioDeviceListCommand:(NSMutableData *)buf
@@ -424,30 +414,51 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 
 - (int)performRemoveIdentityCommand:(const struct bkdm1_sep_ident *)ident
 {
-	if (ident == NULL) {
+	if (ident == NULL || ident->uid != [self currentAccountUserID]) {
 		return EINVAL;
+	}
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	NSUUID *uuid = [[NSUUID alloc] initWithUUIDBytes:ident->uuid];
+	int rc = [self verifyMesaCatalog];
+	if (!rc && (_loadingUserCatalog || ![super getIdentityObjectByUserID:ident->uid UUID:uuid])) {
+		rc = ESTALE;
+	}
+	BK_TRACE("remove.command check=%#x recentKnown=%d recentTarget=%d", rc,
+	    _lastPublishedUUID != nil, [_lastPublishedUUID isEqual:uuid]);
+	if (rc) {
+		[lock unlock];
+		return rc;
 	}
 	struct annibale_fp_delete_req req;
 	memset(&req, 0, sizeof(req));
 	req.mode = ANNIBALE_FP_DELETE_BY_UUID;
 	req.uid = ident->uid;
 	memcpy(req.uuid, ident->uuid, 16);
-	if (ioctl(_devFd, ANNIBALE_FP_IOC_DELETE, &req) != 0 && errno != ENOENT) {
-		return errno ? errno : EIO;
-	}
-	return 0;
+	rc = ioctl(_devFd, ANNIBALE_FP_IOC_DELETE, &req) == 0 ? 0 : (errno ?: EIO);
+	BK_TRACE("remove.driver errno=%d", rc);
+	[lock unlock];
+	return rc;
 }
 
 - (int)performRemoveUserDataCommand:(uint32_t)uid
 {
+	if (uid != [self currentAccountUserID]) {
+		return EINVAL;
+	}
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	int rc = _loadingUserCatalog ? EBUSY : [self verifyMesaCatalog];
+	BK_TRACE("remove.user check=%#x", rc);
 	struct annibale_fp_delete_req req;
 	memset(&req, 0, sizeof(req));
 	req.mode = ANNIBALE_FP_DELETE_ALL_UID;
 	req.uid = uid;
-	if (ioctl(_devFd, ANNIBALE_FP_IOC_DELETE, &req) != 0) {
-		return errno ? errno : EIO;
+	if (!rc && ioctl(_devFd, ANNIBALE_FP_IOC_DELETE, &req) != 0) {
+		rc = errno ?: EIO;
 	}
-	return 0;
+	[lock unlock];
+	return rc;
 }
 
 - (int)performDropUnlockTokenCommand
@@ -458,6 +469,7 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 
 - (int)performDisplayStatusChangedCommand:(BOOL)on
 {
+	BK_TRACE("display on=%d", on);
 	uint32_t val = on ? 1u : 0u;
 	(void)ioctl(_devFd, ANNIBALE_FP_IOC_DISPLAY_STATE, &val);
 	return 0;
@@ -489,179 +501,6 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 {
 	if (outEvent != NULL) {
 		memcpy(outEvent, &_lastMatch, sizeof(*outEvent));
-	}
-	return 0;
-}
-
-/* Catacomb metadata hooks: allow BiometricKitXPCServer to load existing .cat files if present. */
-- (int)performGetCatacombStateCommand:(NSMutableData *)buf
-{
-	if (buf == nil) {
-		return EINVAL;
-	}
-	[buf setLength:0];
-	NSString *dir = [[self catacomb] catacombDir];
-	if (dir.length > 0) {
-		NSArray<NSString *> *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil];
-		BOOL has501 = NO;
-		for (NSString *f in files) {
-			if ([f hasSuffix:@".cat"] && [f containsString:@"501"]) {
-				has501 = YES;
-				break;
-			}
-		}
-		if (has501) {
-			struct bkdm1_catacomb_state st = { .uid = 501u, .state = 1u };
-			[buf appendBytes:&st length:sizeof(st)];
-		}
-	}
-	return 0;
-}
-
-- (int)performGetCatacombGroupStateCommand:(NSMutableData *)buf
-{
-	if (buf != nil) {
-		[buf setLength:0];
-	}
-	return 0;
-}
-
-- (int)performPrepareSaveCatacombCommand:(CatacombComponent *)comp outDataSize:(uint32_t *)outSize
-{
-	(void)comp;
-	if (outSize != NULL) {
-		*outSize = 16u;
-	}
-	return 0;
-}
-
-- (int)performCompleteSaveCatacombCommand:(CatacombComponent *)comp outBuffer:(NSMutableData *)buf
-{
-	(void)comp;
-	if (buf != nil) {
-		uint8_t uuidBytes[16];
-		[_catacombUUID getUUIDBytes:uuidBytes];
-		[buf setLength:0];
-		[buf appendBytes:uuidBytes length:sizeof(uuidBytes)];
-	}
-	return 0;
-}
-
-- (int)performConfirmSaveCatacombCommand:(CatacombComponent *)comp
-{
-	(void)comp;
-	return 0;
-}
-
-- (int)performNoCatacombCommand:(uint32_t)uid
-{
-	(void)uid;
-	return 0;
-}
-
-- (int)performLoadCatacombCommand:(CatacombComponent *)comp inData:(NSData *)data
-{
-	(void)comp;
-	if (data != nil && data.length == 16) {
-		NSUUID *u = [[NSUUID alloc] initWithUUIDBytes:data.bytes];
-		if (u != nil) {
-			_catacombUUID = u;
-		}
-	}
-	return 0;
-}
-
-- (int)performGetCatacombUUIDCommand:(uint32_t)uid outUUID:(NSUUID **)outUUID
-{
-	(void)uid;
-	if (outUUID != NULL) {
-		*outUUID = _catacombUUID;
-	}
-	return 0;
-}
-
-- (int)performGetCatacombHashCommand:(uint32_t)uid outHash:(NSData **)outHash
-{
-	NSMutableData *identBuf = [NSMutableData data];
-	[self performGetIdentitiesListCommand:uid outBuffer:identBuf];
-	uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-	CC_SHA256(identBuf.bytes, (CC_LONG)identBuf.length, digest);
-	if (outHash != NULL) {
-		*outHash = [NSData dataWithBytes:digest length:sizeof(digest)];
-	}
-	return 0;
-}
-
-- (int)performGetProtectedConfigCommand:(uint32_t)uid
-                              outSetCfg:(UserProtectedConfig **)outSet
-                        outEffectiveCfg:(UserProtectedConfig **)outEff
-{
-	(void)uid;
-	UserProtectedConfig *setCfg = [[UserProtectedConfig alloc] init];
-	setCfg.unlockEnabled = _userUnlockEnabled;
-	setCfg.identificationEnabled = _userIdentEnabled;
-	setCfg.loginEnabled = _userLoginEnabled;
-	setCfg.applePayEnabled = _userApplePayEnabled;
-	setCfg.attentionDetectionEnabled = 0;
-	setCfg.periocularMatchEnabled = 0;
-
-	UserProtectedConfig *effCfg = [[UserProtectedConfig alloc] init];
-	effCfg.unlockEnabled = (_userUnlockEnabled != 0 && _sysUnlockEnabled != 0 && _sysBiometryEnabled != 0) ? 1 : 0;
-	effCfg.identificationEnabled = (_userIdentEnabled != 0 && _sysIdentEnabled != 0 && _sysBiometryEnabled != 0) ? 1 : 0;
-	effCfg.loginEnabled = (_userLoginEnabled != 0 && _sysLoginEnabled != 0 && _sysBiometryEnabled != 0) ? 1 : 0;
-	effCfg.applePayEnabled = (_userApplePayEnabled != 0 && _sysBiometryEnabled != 0) ? 1 : 0;
-	effCfg.attentionDetectionEnabled = 0;
-	effCfg.periocularMatchEnabled = 0;
-
-	if (outSet != NULL) *outSet = setCfg;
-	if (outEff != NULL) *outEff = effCfg;
-	return 0;
-}
-
-- (int)performGetSystemProtectedConfigCommand:(SystemProtectedConfig **)outCfg
-{
-	SystemProtectedConfig *cfg = [[SystemProtectedConfig alloc] init];
-	cfg.biometryEnabled = _sysBiometryEnabled;
-	cfg.unlockEnabled = _sysUnlockEnabled;
-	cfg.identificationEnabled = _sysIdentEnabled;
-	cfg.loginEnabled = _sysLoginEnabled;
-	cfg.unlockTokenMaxLifetime = _sysUnlockLifetime;
-	cfg.bioMatchLifespan = 30;
-	cfg.passcodeInputLifespan = 30;
-	cfg.periocularMatchEnabled = 0;
-	if (outCfg != NULL) {
-		*outCfg = cfg;
-	}
-	return 0;
-}
-
-- (int)performSetProtectedConfigCommand:(uint32_t)uid
-                                    cfg:(UserProtectedConfig *)cfg
-                               authData:(const void *)auth
-{
-	(void)uid;
-	(void)auth;
-	if (cfg != nil) {
-		if (cfg.unlockEnabled >= 0) _userUnlockEnabled = cfg.unlockEnabled ? 1 : 0;
-		if (cfg.identificationEnabled >= 0) _userIdentEnabled = cfg.identificationEnabled ? 1 : 0;
-		if (cfg.loginEnabled >= 0) _userLoginEnabled = cfg.loginEnabled ? 1 : 0;
-		if (cfg.applePayEnabled >= 0) _userApplePayEnabled = cfg.applePayEnabled ? 1 : 0;
-		[self savePersistedConfig];
-	}
-	return 0;
-}
-
-- (int)performSetSystemProtectedConfigCommand:(SystemProtectedConfig *)cfg
-                                     authData:(const void *)auth
-{
-	(void)auth;
-	if (cfg != nil) {
-		if (cfg.biometryEnabled >= 0) _sysBiometryEnabled = cfg.biometryEnabled ? 1 : 0;
-		if (cfg.unlockEnabled >= 0) _sysUnlockEnabled = cfg.unlockEnabled ? 1 : 0;
-		if (cfg.identificationEnabled >= 0) _sysIdentEnabled = cfg.identificationEnabled ? 1 : 0;
-		if (cfg.loginEnabled >= 0) _sysLoginEnabled = cfg.loginEnabled ? 1 : 0;
-		if (cfg.unlockTokenMaxLifetime > 0) _sysUnlockLifetime = cfg.unlockTokenMaxLifetime;
-		[self savePersistedConfig];
 	}
 	return 0;
 }
@@ -715,12 +554,44 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 	return @"Finger";
 }
 
+/* On 23G90 the server appends the new operation before calling perform*.
+ * switchToNextBioOperation: retires the oldest active operation and handles
+ * its paused state. Superseding the hardware job alone leaves that head live. */
+- (void)finishInterruptedOperation:(BiometricOperation *)op
+{
+	if (op == nil || [self activeBioOpsQueue].firstObject != op) {
+		return;
+	}
+	if (op.status == 4) {
+		uint32_t message = [op cancelledMessage];
+		if (message != 0) {
+			[self sendStatusMessage:message toClient:op.client];
+		}
+	}
+	[self switchToNextBioOperation:YES];
+}
+
+- (void)activateDeviceOperation:(BiometricOperation *)op
+{
+	BiometricOperation *previous = _currentOp;
+	_currentOp = op;
+	if (previous != nil && previous != op) {
+		BK_TRACE("queue.replace previous=%d status=%d next=%d", previous.type, previous.status, op.type);
+		[self finishInterruptedOperation:previous];
+	}
+}
+
 - (int)performEnrollCommand:(BiometricEnrollOperation *)op
 {
-	if (op == nil) {
+	if (op == nil || op.userID != [self currentAccountUserID]) {
 		return EINVAL;
 	}
+	int catalogRC = [self verifyMesaCatalog];
+	if (catalogRC) {
+		return catalogRC;
+	}
 	uint64_t seq = atomic_fetch_add(&_activeSeq, 1) + 1;
+	BK_TRACE("enroll.command");
 	(void)ioctl(_devFd, ANNIBALE_FP_IOC_CANCEL);
 
 	uint32_t uid = op.userID;
@@ -734,10 +605,12 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 	strlcpy(eb.name, fingerName.UTF8String ?: "Finger", sizeof(eb.name));
 	if (ioctl(_devFd, ANNIBALE_FP_IOC_ENROLL_BEGIN, &eb) != 0) {
 		int err = errno ? errno : EIO;
+		BK_TRACE("enroll.begin errno=%d", err);
 		os_log_error(__osLog, "BKDM1: ENROLL_BEGIN failed errno=%d ta=%d", err, eb.ta_status);
 		return err;
 	}
 
+	[self activateDeviceOperation:op];
 	uint32_t slotId = eb.slot_id_out;
 	pthread_mutex_lock(&_alignLock);
 	bkdm1_build_alignment_packet(_alignBuf, 0, false);
@@ -750,8 +623,11 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 		uint32_t completedSteps = 0;
 		uint32_t alignNodes = 0;
 		uint32_t totalSteps = 16;
-		uint32_t consecutivePartials = 0;
 		[self waitForFingerReleaseWithSeq:seq];
+		if (atomic_load(&_activeSeq) == seq) {
+			uint32_t status __unused = bkdm1_post_fod_hud(kAnnibaleFODHudReady);
+			BK_TRACE("enroll.hud.ready rc=%u", status);
+		}
 
 		while (atomic_load(&_activeSeq) == seq) {
 			uint32_t waitMs = 1000u;
@@ -766,6 +642,7 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 				break;
 			}
 
+			bkdm1_post_fod_hud(kAnnibaleFODHudPressed);
 			dispatch_async(cmdQ, ^{
 				if (atomic_load(&_activeSeq) == seq) {
 					[self sendStatusMessage:kBKStatusFingerOn toClient:client];
@@ -784,6 +661,9 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 				int savedErr = errno;
 				if (savedErr == ETIMEDOUT || savedErr == EAGAIN || savedErr == EINTR) {
 					[self waitForFingerReleaseWithSeq:seq];
+					if (atomic_load(&_activeSeq) == seq) {
+						bkdm1_post_fod_hud(kAnnibaleFODHudReady);
+					}
 					dispatch_async(cmdQ, ^{
 						if (atomic_load(&_activeSeq) == seq) {
 							[self sendStatusMessage:kBKStatusFingerOff toClient:client];
@@ -794,6 +674,9 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 				os_log_error(__osLog, "BKDM1: ENROLL_STEP failed errno=%d ta=%d", savedErr, es.ta_status);
 				dispatch_async(cmdQ, ^{
 					if (atomic_load(&_activeSeq) == seq) {
+						if (self->_currentOp == op) {
+							self->_currentOp = nil;
+						}
 						[self sendStatusMessage:kBKStatusFingerOff toClient:client];
 						[client enrollResult:nil details:nil];
 						[self switchToNextBioOperation:YES];
@@ -802,11 +685,12 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 				break;
 			}
 
+			BK_TRACE("enroll.step cap=%d remaining=%u total=%u", (int)es.capture_code,
+			    (unsigned)es.steps_remaining, (unsigned)es.total_steps);
 			if (es.total_steps > 0) {
 				totalSteps = es.total_steps;
 			}
 			if (es.ta_status == 0 && (es.capture_code == 1 || es.capture_code == 2 || es.done)) {
-				consecutivePartials = 0;
 				if (alignNodes < BKDM1_ALIGNMENT_MAX_NODES) {
 					alignNodes++;
 				}
@@ -818,6 +702,9 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 					}
 				}
 				bool isDone = (es.done != 0 && es.committed != 0);
+				if (es.done) {
+					BK_TRACE("enroll.done committed=%d", isDone);
+				}
 				pthread_mutex_lock(&_alignLock);
 				bkdm1_build_alignment_packet(_alignBuf, alignNodes, false);
 				pthread_mutex_unlock(&_alignLock);
@@ -831,11 +718,15 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 				uint32_t msg = kBKStatusEnrollProgressBase + progress;
 				dispatch_async(cmdQ, ^{
 					if (atomic_load(&_activeSeq) != seq) {
+						BK_TRACE("enroll.stale source=%llu done=%d", (unsigned long long)seq, isDone);
 						return;
 					}
-					[self sendStatusMessage:msg toClient:client];
-					if (isDone) {
-						[self sendStatusMessage:kBKStatusFingerOff toClient:client];
+					if (!isDone) {
+						[self sendStatusMessage:msg toClient:client];
+					} else {
+						if (self->_currentOp == op) {
+							self->_currentOp = nil;
+						}
 						BiometricKitIdentity *ident = [BiometricKitIdentity biometricKitIdentity];
 						if (ident == nil) {
 							ident = [[BiometricKitIdentity alloc] init];
@@ -847,26 +738,43 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 						ident.entity = (int)slotId;
 						ident.name = fingerName;
 						ident.creationTime = [NSDate date];
-						[self addIdentityObject:ident];
-						[self updatePropertiesOfIdentities];
-						[self saveCatacomb];
-						[self updateEnrollmentChangedNotification:YES];
+						int rc = ident ? [self publishEnrolledIdentity:ident] : ENOMEM;
+						if (rc) {
+							/* A failed save can follow a successful firmware commit. A
+							 * mismatched catalog cannot authorize a compensating delete. */
+							BK_TRACE("enroll.failed rc=%#x", rc);
+							os_log_error(__osLog, "BKDM1: enrollment catalog rc=%#x", rc);
+							ident = nil;
+						} else {
+							[self sendStatusMessage:msg toClient:client];
+						}
+						[self sendStatusMessage:kBKStatusFingerOff toClient:client];
+						BK_TRACE("enroll.callback");
 						[client enrollResult:ident details:nil];
+						BK_TRACE("enroll.callback.sent");
 						[self switchToNextBioOperation:YES];
 					}
 				});
 				if (isDone) {
 					break;
 				}
-			} else if (++consecutivePartials >= 5u) {
-				consecutivePartials = 0;
+			} else {
+				uint32_t rejMsg = kBKStatusCapturePartial;
+				if (es.capture_code == -16) {
+					rejMsg = kBKStatusScanTooShort;
+				} else if (es.capture_code == -2 || es.capture_code == -5) {
+					rejMsg = kBKStatusImageRejectedDirty;
+				}
 				dispatch_async(cmdQ, ^{
 					if (atomic_load(&_activeSeq) == seq) {
-						[self sendStatusMessage:kBKStatusCapturePartial toClient:client];
+						[self sendStatusMessage:rejMsg toClient:client];
 					}
 				});
 			}
 			[self waitForFingerReleaseWithSeq:seq];
+			if (atomic_load(&_activeSeq) == seq) {
+				bkdm1_post_fod_hud(kAnnibaleFODHudReady);
+			}
 			dispatch_async(cmdQ, ^{
 				if (atomic_load(&_activeSeq) == seq) {
 					[self sendStatusMessage:kBKStatusFingerOff toClient:client];
@@ -874,6 +782,8 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 			});
 		}
 		if (atomic_load(&_activeSeq) == seq) {
+			bkdm1_post_fod_hud(kAnnibaleFODHudHidden);
+			BK_TRACE("enroll.cleanup.cancel");
 			(void)ioctl(_devFd, ANNIBALE_FP_IOC_CANCEL);
 		}
 	});
@@ -888,10 +798,13 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 	uint64_t seq = atomic_fetch_add(&_activeSeq, 1) + 1;
 	(void)ioctl(_devFd, ANNIBALE_FP_IOC_CANCEL);
 
+	[self activateDeviceOperation:op];
 	uint32_t uid = op.userID;
 	BOOL forUnlock = op.forUnlock;
 	BOOL forCredentialSet = op.forCredentialSet;
-	BOOL stopOnSuccess = op.stopOnSuccess || forUnlock || forCredentialSet;
+	BOOL isExtend = (op == _extendEnrollOp) && !forUnlock && !forCredentialSet;
+	BK_TRACE("match.command extend=%d unlock=%d credentialSet=%d", isExtend, forUnlock, forCredentialSet);
+	BOOL stopOnSuccess = isExtend ? NO : (op.stopOnSuccess || forUnlock || forCredentialSet);
 	BOOL noBioLockout = op.noBioLockout;
 	NSData *acmData = [op.acmContext copy];
 	NSData *selectedBlob = [op.selectedIdentitiesBlob copy];
@@ -899,19 +812,44 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 	dispatch_queue_t cmdQ = [self cmdDispatchQueue] ?: dispatch_get_main_queue();
 
 	dispatch_async(_hwQueue, ^{
-		struct annibale_fp_list list;
-		memset(&list, 0, sizeof(list));
-		if (ioctl(_devFd, ANNIBALE_FP_IOC_LIST, &list) != 0 || list.count == 0) {
+		if (atomic_load(&_activeSeq) != seq) {
 			return;
 		}
-		/* Pre-warm fingerpr_ann session ahead of finger-down without consuming a touch. */
-		struct annibale_fp_match_req warm;
-		memset(&warm, 0, sizeof(warm));
-		warm.uid = uid;
-		warm.wait_finger = 2u;
-		(void)ioctl(_devFd, ANNIBALE_FP_IOC_MATCH, &warm);
+		int listRC = [self verifyMesaCatalog];
+		uint32_t count = (uint32_t)[self identitiesCount];
+		BK_TRACE("match.list source=%llu errno=%d count=%u", (unsigned long long)seq,
+		    listRC, count);
+		if (atomic_load(&_activeSeq) != seq) {
+			return;
+		}
+		int warmRC = listRC ?: ENOENT;
+		if (!listRC && count) {
+			struct annibale_fp_match_req warm = { .uid = uid, .wait_finger = 2u };
+			warmRC = ioctl(_devFd, ANNIBALE_FP_IOC_MATCH, &warm) == 0 ? 0 : (errno ?: EIO);
+			BK_TRACE("match.warm source=%llu errno=%d", (unsigned long long)seq, warmRC);
+		}
+		if (warmRC != 0) {
+			dispatch_async(cmdQ, ^{
+				if (atomic_load(&_activeSeq) == seq) {
+					bkdm1_post_fod_hud(kAnnibaleFODHudHidden);
+					(void)ioctl(_devFd, ANNIBALE_FP_IOC_CANCEL);
+					if (self->_currentOp == op) {
+						self->_currentOp = nil;
+					}
+					[self switchToNextBioOperation:YES];
+				}
+			});
+			return;
+		}
+		if (atomic_load(&_activeSeq) != seq) {
+			return;
+		}
 		if (!forUnlock) {
 			[self waitForFingerReleaseWithSeq:seq];
+		}
+		if (atomic_load(&_activeSeq) == seq) {
+			uint32_t status __unused = bkdm1_post_fod_hud(kAnnibaleFODHudReady);
+			BK_TRACE("match.hud.ready rc=%u", status);
 		}
 
 		uint32_t consecutivePartials = 0;
@@ -919,17 +857,23 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 			uint32_t waitMs = 1000u;
 			int wrc = ioctl(_devFd, ANNIBALE_FP_IOC_WAIT_FINGER, &waitMs);
 			if (atomic_load(&_activeSeq) != seq) {
+				BK_TRACE("match.wait.ended source=%llu errno=%d", (unsigned long long)seq,
+				    wrc == 0 ? 0 : errno);
 				break;
 			}
 			if (wrc != 0) {
 				if (errno == ETIMEDOUT || errno == EINTR) {
 					continue;
 				}
+				BK_TRACE("match.wait errno=%d", errno);
 				break;
 			}
 
+			BK_TRACE("match.contact source=%llu", (unsigned long long)seq);
+			bkdm1_post_fod_hud(kAnnibaleFODHudPressed);
 			dispatch_async(cmdQ, ^{
 				if (atomic_load(&_activeSeq) == seq) {
+					BK_TRACE("match.fingerOn source=%llu", (unsigned long long)seq);
 					[self sendStatusMessage:kBKStatusFingerOn toClient:client];
 				}
 			});
@@ -945,12 +889,19 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 				mr.acm_context_len = (uint32_t)acmData.length;
 				memcpy(mr.acm_context, acmData.bytes, acmData.length);
 			}
+			BK_TRACE("match.submit source=%llu unlock=%d credentialSet=%d", (unsigned long long)seq,
+			    !!mr.for_unlock, !!mr.for_credential_set);
 			int mrc = ioctl(_devFd, ANNIBALE_FP_IOC_MATCH, &mr);
+			BK_TRACE("match.return source=%llu errno=%d ta=%d result=%d", (unsigned long long)seq,
+			    mrc == 0 ? 0 : errno, (int)mr.ta_status, (int)mr.match_status);
 			if (atomic_load(&_activeSeq) != seq) {
 				break;
 			}
 			if (mrc != 0 && (errno == ETIMEDOUT || errno == EAGAIN || errno == EINTR)) {
 				[self waitForFingerReleaseWithSeq:seq];
+				if (atomic_load(&_activeSeq) == seq) {
+					bkdm1_post_fod_hud(kAnnibaleFODHudReady);
+				}
 				dispatch_async(cmdQ, ^{
 					if (atomic_load(&_activeSeq) == seq) {
 						[self sendStatusMessage:kBKStatusFingerOff toClient:client];
@@ -961,6 +912,7 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 
 			BOOL allowed = (mr.match_status == 1) &&
 			    bkdm1_selected_blob_allows(selectedBlob, mr.matched.uid, mr.matched.uuid);
+			BK_TRACE("match.dispatch accepted=%d stop=%d", allowed, stopOnSuccess);
 			if (mr.match_status == 1 && allowed) {
 				consecutivePartials = 0;
 				__block BOOL shouldStop = stopOnSuccess;
@@ -970,15 +922,14 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 						return;
 					}
 					if (stopOnSuccess) {
+						if (self->_currentOp == op) {
+							self->_currentOp = nil;
+						}
 						[self sendStatusMessage:kBKStatusFingerOff toClient:client];
 					}
 					_bioFailCount = 0;
 					NSUUID *u = [[NSUUID alloc] initWithUUIDBytes:mr.matched.uuid];
 					BiometricKitIdentity *ident = [self getIdentityObjectByUserID:mr.matched.uid UUID:u];
-					if (ident == nil) {
-						[self syncIdentitiesFromKernel];
-						ident = [self getIdentityObjectByUserID:mr.matched.uid UUID:u];
-					}
 					if (ident != nil) {
 						ident.matchCount += 1;
 					}
@@ -995,6 +946,8 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 						@"BKMatchDetailCredentialAdded": @(mr.acm_granted != 0),
 						@"BKMatchDetailResultIgnored": @NO,
 					};
+					BK_TRACE("match.callback identityPresent=%d unlocked=%d credentialAdded=%d",
+					    ident != nil, !!mr.bio_unlock_armed, !!mr.acm_granted);
 					[client matchResult:ident details:details];
 					if (stopOnSuccess) {
 						[self switchToNextBioOperation:YES];
@@ -1003,7 +956,14 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 				if (shouldStop) {
 					break;
 				}
-			} else if (mr.match_status < 0 || (mr.match_status == 1 && !allowed)) {
+			} else if (mr.match_status < 0 || (mr.match_status == 1 && !allowed) ||
+			    (isExtend && mrc == 0 && mr.match_status == 0)) {
+				/*
+				 * During Phase 2 ("调整握姿", isExtend == YES), edge/tip touches naturally
+				 * cover only part of the ultrasonic die (match_status <= 0); delivering
+				 * matchResult:nil triggers extendEnroll:hasUpdated:NO haptic + outer-ring
+				 * progress. BiometricSupport owns the lockout policy.
+				 */
 				consecutivePartials = 0;
 				__block BOOL lockedNow = NO;
 				dispatch_sync(cmdQ, ^{
@@ -1025,8 +985,11 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 
 					uint32_t sks = 0;
 					[self performGetSKSLockStateCommand:uid outState:&sks];
-					lockedNow = (sks & kBKLockoutBioLockout) != 0;
+					lockedNow = !noBioLockout && ((sks & kBKLockoutBioLockout) != 0);
 					if (lockedNow) {
+						if (self->_currentOp == op) {
+							self->_currentOp = nil;
+						}
 						[self sendStatusMessage:kBKStatusFingerOff toClient:client];
 					}
 					NSDictionary *details = @{
@@ -1035,6 +998,7 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 						@"BKMatchDetailCredentialAdded": @NO,
 						@"BKMatchDetailResultIgnored": @NO,
 					};
+					BK_TRACE("match.callback identityPresent=0 lockedOut=%d", lockedNow);
 					[client matchResult:nil details:details];
 					if (lockedNow) {
 						[self switchToNextBioOperation:YES];
@@ -1052,6 +1016,9 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 				});
 			}
 			[self waitForFingerReleaseWithSeq:seq];
+			if (atomic_load(&_activeSeq) == seq) {
+				bkdm1_post_fod_hud(kAnnibaleFODHudReady);
+			}
 			dispatch_async(cmdQ, ^{
 				if (atomic_load(&_activeSeq) == seq) {
 					[self sendStatusMessage:kBKStatusFingerOff toClient:client];
@@ -1059,6 +1026,8 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 			});
 		}
 		if (atomic_load(&_activeSeq) == seq) {
+			BK_TRACE("match.cleanup source=%llu", (unsigned long long)seq);
+			bkdm1_post_fod_hud(kAnnibaleFODHudHidden);
 			(void)ioctl(_devFd, ANNIBALE_FP_IOC_CANCEL);
 		}
 	});
@@ -1071,12 +1040,17 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 		return EINVAL;
 	}
 	uint64_t seq = atomic_fetch_add(&_activeSeq, 1) + 1;
+	BK_TRACE("presence.command");
 	(void)ioctl(_devFd, ANNIBALE_FP_IOC_CANCEL);
 
+	[self activateDeviceOperation:op];
 	BiometricKitXPCExportedClientObject *client = op.client;
 	dispatch_queue_t cmdQ = [self cmdDispatchQueue] ?: dispatch_get_main_queue();
 
 	dispatch_async(_hwQueue, ^{
+		if (atomic_load(&_activeSeq) == seq) {
+			bkdm1_post_fod_hud(kAnnibaleFODHudReady);
+		}
 		while (atomic_load(&_activeSeq) == seq) {
 			uint32_t waitMs = 1000u;
 			int wrc = ioctl(_devFd, ANNIBALE_FP_IOC_WAIT_FINGER, &waitMs);
@@ -1084,17 +1058,26 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 				break;
 			}
 			if (wrc == 0) {
+				BK_TRACE("presence.contact source=%llu", (unsigned long long)seq);
+				bkdm1_post_fod_hud(kAnnibaleFODHudPressed);
 				dispatch_async(cmdQ, ^{
 					if (atomic_load(&_activeSeq) == seq) {
+						if (self->_currentOp == op) {
+							self->_currentOp = nil;
+						}
 						[self sendStatusMessage:kBKStatusFingerOn toClient:client];
 						[self switchToNextBioOperation:YES];
 					}
 				});
-				break;
+				return;
 			}
 			if (errno != ETIMEDOUT && errno != EINTR) {
 				break;
 			}
+		}
+		BK_TRACE("presence.exit source=%llu", (unsigned long long)seq);
+		if (atomic_load(&_activeSeq) == seq) {
+			bkdm1_post_fod_hud(kAnnibaleFODHudHidden);
 		}
 	});
 	return 0;
@@ -1102,8 +1085,22 @@ bkdm1_selected_blob_allows(NSData *blob, uint32_t uid, const uint8_t uuid[16])
 
 - (int)performCancelCommand
 {
+	BK_TRACE("cancel.command type=%d status=%d", _currentOp.type, _currentOp.status);
 	atomic_fetch_add(&_activeSeq, 1);
+	bkdm1_post_fod_hud(kAnnibaleFODHudHidden);
 	(void)ioctl(_devFd, ANNIBALE_FP_IOC_CANCEL);
+
+	BiometricOperation *op = _currentOp;
+	if (op != nil && op.status == 4) {
+		dispatch_queue_t cmdQ = [self cmdDispatchQueue] ?: dispatch_get_main_queue();
+		dispatch_async(cmdQ, ^{
+			if (self->_currentOp == op && op.status == 4) {
+				self->_currentOp = nil;
+				BK_TRACE("cancel.complete type=%d current=%d", op.type, [self runningBioOp] == op);
+				[self finishInterruptedOperation:op];
+			}
+		});
+	}
 	return 0;
 }
 

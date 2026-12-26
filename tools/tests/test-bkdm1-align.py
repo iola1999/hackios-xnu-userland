@@ -16,6 +16,7 @@ C_HARNESS = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include "bkdm1_alignment.h"
+#include "bkdm1_private.h"
 
 static uint16_t rd_u16(const uint8_t *b, size_t off) {
     return (uint16_t)b[off] | ((uint16_t)b[off + 1] << 8);
@@ -122,6 +123,18 @@ static void simulate_nodevis_step(struct nodevis_set *set, const uint8_t *pkt, b
 }
 
 int main(void) {
+    /* The lock screen can offer a match only after the first passcode unlock.
+     * The device mask and the client lockout enum use different encodings. */
+    const uint32_t ready = kAKSFlagBeenUnlocked | kAKSFlagLocked;
+    assert(bkdm1_session_state(true, ready, 0, false, true) == 8u);
+    assert(bkdm1_session_state(true, kAKSFlagLocked, 0, false, true) == 16u);
+    assert(bkdm1_session_state(true, ready | kAKSFlagThreshold, 0, false, true) == 4u);
+    assert(bkdm1_session_state(true, ready, 30, false, true) == 4u);
+    assert(bkdm1_session_state(true, ready, 0, true, true) == 4u);
+    assert(bkdm1_session_state(false, ready, 0, false, true) == 0u);
+    assert(bkdm1_session_state(true, ready | kAKSFlagNoPin, 0, false, true) == 0u);
+    assert(bkdm1_session_state(true, ready, 0, false, false) == 0u);
+
     struct nodevis_set set = { 0 };
     uint8_t pkt[BKDM1_ALIGNMENT_BYTES];
 
@@ -140,6 +153,19 @@ int main(void) {
         simulate_nodevis_step(&set, pkt, false);
         assert(set.num_vertices == step && set.num_comps == 1u);
     }
+
+    /* Verify BiometricSupport 0x229506c70 selectedIdentitiesBlob (4B count + 20B sep_ident[]). */
+    uint8_t uuid_a[16] = { 0x7d, 0xd7, 0xe1, 0x50, 0xca, 0x5a, 0x44, 0xf4, 0x90, 0xec, 0x3c, 0xc3, 0x30, 0x1a, 0x11, 0x45 };
+    uint8_t uuid_b[16] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00 };
+    uint8_t blob[24] = { 0 };
+    uint32_t cnt = 1u, uid501 = 501u;
+    memcpy(blob + 0, &cnt, 4);
+    memcpy(blob + 4, &uid501, 4);
+    memcpy(blob + 8, uuid_a, 16);
+    assert(bkdm1_selected_bytes_allow(NULL, 0, 501u, uuid_a));
+    assert(bkdm1_selected_bytes_allow(blob, sizeof(blob), 501u, uuid_a));
+    assert(!bkdm1_selected_bytes_allow(blob, sizeof(blob), 501u, uuid_b));
+    assert(!bkdm1_selected_bytes_allow(blob, sizeof(blob), 502u, uuid_a));
 
     printf("test-bkdm1-align: all assertions passed\n");
     return 0;

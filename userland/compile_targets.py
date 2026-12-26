@@ -68,7 +68,8 @@ TARGETS = [
         "install_name": "/annibale/lib/libannibale-sb26.dylib",
         "sources": [
             "src/inject/inject_sb26.c", "src/inject/inject_sb26_layers.c",
-            "src/inject/inject_sb26_rate.c", "src/inject/inject_posterboard.c",
+            "src/inject/inject_sb26_rate.c", "src/inject/inject_sb26_fod.c",
+            "src/inject/inject_posterboard.c",
         ],
         "flags": ["-Os", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "Metal", "-lobjc", "-lMobileGestalt"],
     },

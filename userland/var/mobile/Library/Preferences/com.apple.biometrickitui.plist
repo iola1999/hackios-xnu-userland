@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Under-display ultrasonic Touch ID: pressing FOD generates touchscreen touches on
+	     BKUIFingerprintEnrollViewController.view; disable physical-Home-button screen-tap alert. -->
+	<key>hideEnrollTapScreenMessage</key>
+	<true/>
+</dict>
+</plist>

@@ -38,6 +38,7 @@
 extern const void *_dyld_get_shared_cache_range(size_t *);
 void sb26_install_layer_dump(void);   /* inject_sb26_layers.c */
 void sb26_install_rate(uintptr_t slide);   /* inject_sb26_rate.c */
+void sb26_install_fod_hud(void);   /* inject_sb26_fod.c */
 static void sb26_sync_initial_brightness(int call_bks_set);
 
 static atomic_uint activation_calls;
@@ -917,6 +918,17 @@ install_sb26(void)
         sb26_ensure_chinese_preferences();
         sb26_sync_initial_brightness(0);
     }
+    if (!strcmp(prog, "SpringBoard") || !strcmp(prog, "Preferences")) {
+        /*
+         * Under-display ultrasonic sensor sits under the touchscreen; enable Apple's built-in
+         * BKUIBundleSettings key (BiometricKitUI 0x248a5edfc) so pressing FOD does not trigger
+         * the physical-Home-button screen-tap alert ("TOUCH_AND_COVER").
+         */
+        CFPreferencesSetValue(CFSTR("hideEnrollTapScreenMessage"), kCFBooleanTrue,
+            CFSTR("com.apple.biometrickitui"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        CFPreferencesSynchronize(CFSTR("com.apple.biometrickitui"),
+            kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    }
     sb26_clear_wifi_join_failures();
     sb26_install_localization_hooks();
     if (!strcmp(prog, "lsd") || !strcmp(prog, "wifid")) return;
@@ -951,6 +963,7 @@ install_sb26(void)
     install_unlock();
     sb26_install_layer_dump();
     sb26_install_rate(slide);
+    sb26_install_fod_hud();
     install_powerdown_hooks();
     sb26_install_localization_hooks();
 }
