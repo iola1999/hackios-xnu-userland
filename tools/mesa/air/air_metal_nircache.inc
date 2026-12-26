@@ -28,6 +28,12 @@
 #include "util/crc32.h"
 #include "util/mesa-blake3.h"
 
+#if !defined(RWA_NIR_COMPILER_ID) && defined(__has_include)
+#if __has_include("air_nircache_key.h")
+#include "air_nircache_key.h"
+#endif
+#endif
+
 #define NIRC_DEFAULT_DIR   "/private/var/db/annibale-nircache"
 #define NIRC_MAGIC         0x4352494eu /* "NIRC" */
 /* 3: varying slots came from the semantic index in the name, which collided COLOR0
@@ -194,6 +200,32 @@ nircache_hash_key(const void *bitcode, size_t size, const char *entry,
 }
 
 static bool
+nircache_compiler_key(char out[64])
+{
+#ifdef RWA_NIR_COMPILER_ID
+   const char *id = RWA_NIR_COMPILER_ID;
+   if (id != NULL) {
+      size_t len = strlen(id);
+      bool ok = len >= 8u && len <= 60u;
+      for (size_t i = 0; ok && i < len; i++) {
+         unsigned char c = (unsigned char)id[i];
+         ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+              (c >= 'A' && c <= 'Z') || c == '-' || c == '_';
+      }
+      if (ok) {
+         memcpy(out, id, len + 1u);
+         return true;
+      }
+   }
+#endif
+   char uuid[37];
+   if (!nircache_uuid_string(uuid))
+      return false;
+   memcpy(out, uuid, sizeof(uuid));
+   return true;
+}
+
+static bool
 nircache_paths(const char *hex, char *bucket_dir, size_t bucket_sz,
                char *uuid_dir, size_t uuid_sz, char *file_path, size_t file_sz)
 {
@@ -201,13 +233,13 @@ nircache_paths(const char *hex, char *bucket_dir, size_t bucket_sz,
    if (!root || !root[0])
       root = NIRC_DEFAULT_DIR;
 
-   char uuid[37];
-   if (!nircache_uuid_string(uuid))
+   char key_dir[64];
+   if (!nircache_compiler_key(key_dir))
       return false;
 
-   int n1 = snprintf(uuid_dir, uuid_sz, "%s/%s", root, uuid);
-   int n2 = snprintf(bucket_dir, bucket_sz, "%s/%s/%.2s", root, uuid, hex);
-   int n3 = snprintf(file_path, file_sz, "%s/%s/%.2s/%s", root, uuid, hex, hex);
+   int n1 = snprintf(uuid_dir, uuid_sz, "%s/%s", root, key_dir);
+   int n2 = snprintf(bucket_dir, bucket_sz, "%s/%s/%.2s", root, key_dir, hex);
+   int n3 = snprintf(file_path, file_sz, "%s/%s/%.2s/%s", root, key_dir, hex, hex);
    return n1 > 0 && (size_t)n1 < uuid_sz &&
           n2 > 0 && (size_t)n2 < bucket_sz &&
           n3 > 0 && (size_t)n3 < file_sz;
